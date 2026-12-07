@@ -1,0 +1,1 @@
+import{n as e,t}from"./brand.BEjJX0yA.js";document.addEventListener(`astro:after-swap`,e),document.addEventListener(`astro:page-load`,()=>t());

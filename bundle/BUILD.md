@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.5)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.6)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -88,6 +88,42 @@ carries local changes that are not in any upstream release:
   email-prefix name. Pinned by the "renamed display name survives re-login"
   test in `apps/api/src/test/auth.test.ts` (verified it fails without the
   fix).
+- Full-dashboard restyle + rename to Cadence (custom.6): the whole web app
+  now matches Kavinda's reference dashboard — soft white cards with large
+  rounded corners (~16–20px) on a dotted light background, dark + yellow
+  accent cards, green/orange/blue accents, striped progress bars,
+  pills/chips, circular chevron buttons, Inter type. `tokens.css` carries
+  the new scale (Inter font stack; radii sm 8 / md 12 / lg 16 / sheet
+  20px; light bg `#f5f5f3`, surface `#ffffff`; sky accent `#0369a1` light /
+  `#38bdf8` dark; note `#fde68a`/`#fbbf24`; dark-card `#111214` etc.) and
+  `global.css` maps them into the Tailwind theme; `shell.css` adds the
+  dotted body background and the dark-pill active nav; `components.css`
+  adds `.card`, `.card-dark`, `.note-card`, `.pill`, `.bar-striped`,
+  `.chevron-btn`. Pinned by `tokens.restyle.test.ts`. The comfortable
+  spacing from custom.4 is unchanged, as are project colours and
+  status/priority semantics; dark theme stays usable and coherent.
+- Poppins dropped entirely (custom.6, Kavinda's call): Inter is the UI
+  face everywhere, self-hosted (`apps/web/public/fonts/Inter-Variable.woff2`
+  + `@font-face` in `Base.astro`; IBM Plex Sans font files deleted).
+  `scripts/patch-web-ui.py` no longer injects any font — it is logo-only
+  now and fails the build if the string "Poppins" shows up anywhere in the
+  bundle. No "Poppins" in the built `web/` (verified).
+- Product renamed to Cadence (custom.6): the topbar wordmark, all page
+  titles/meta (`— Cadence`), the manifest name/short_name, the deploy-level
+  brand default (`apps/api/src/routes/config.ts`, `utils/brand.ts`
+  `DEFAULT_NAME`, mark fallback "P"→"C"), the share view's "Go to Cadence",
+  and the workspace name in prod D1 (done directly in D1, slug stays
+  `projektor`). The Worker, GitHub repo, D1/KV/R2 names and the GAMES logo
+  are unchanged; the URL stays `projektor.kiwiyaaa.workers.dev`. The
+  only remaining "Projektor" strings in the built HTML are the `Projektor
+  Mono` monospace font name. Test fixtures that asserted the old deploy
+  default were updated (`brand.test.ts`, `ShareView.test.tsx`,
+  `Base.pwa-register.test.ts`, `WikiPage.test.tsx`,
+  `apps/api/src/test/config.test.ts`).
+- Island accents (custom.6): the metrics lead-time Count tile is the dark
+  featured card (`StatTile tone="dark"` / `DistributionTiles featured`);
+  the sprint velocity bars use the striped track (`.bar-striped`); the
+  active-sprint notice is the yellow note card (`.note-card`).
 
 ## How it was produced
 
@@ -99,17 +135,26 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.5
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.6
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
 stages `worker.js`, `web/`, `migrations/` under `dist/release-stage/`. Those
-three were copied here verbatim. (`pnpm` is at `~/.local/bin/pnpm`, not on
-PATH — prefix the build with `PATH="$HOME/.local/bin:$PATH"`.)
+three were copied here verbatim. (`pnpm` 10.18.0 is at
+`~/workspace/tools/pnpm/node_modules/.bin/pnpm`, not on PATH — prefix the
+build with `PATH="$HOME/workspace/tools/pnpm/node_modules/.bin:$PATH"` and
+`npm_config_manage_package_manager_versions=false`.)
 
-- Web tests at build time: 93 files, 1120 tests, all passed (exit 0).
-- API tests at build time: 134 files, 2416 tests, all passed (exit 0). The
-  first full run after the icon swap showed 7 failing tests in 2 files:
+- Web tests at build time: 94 files, 1125 tests, all passed (exit 0).
+  The first run after the rename showed 12 failing tests in 5 files
+  (brand/share-view/Base/WikiPage fixtures still asserting the old
+  "Projektor" deploy default, plus the new `tokens.restyle.test.ts`
+  catching an "IBM Plex Sans" mention in its own comment in
+  `tokens.css`); all fixed by updating the fixtures and the comment.
+  Re-run green, no unhandled errors.
+- API tests at build time (custom.6): 134 files, 2416 tests, all passed
+  (exit 0), first run, after the `deriveBrandMark` fallback test was
+  updated to "C". The v14 run below had shown 7 failing tests in 2 files:
   WikiPage label assertions still expected the literal "+ New page" /
   "+ Child page" text (the "+" is now a PlusIcon, so the assertions check
   the words without it), and 4 upstream IssueList date-range tests failed
@@ -127,13 +172,20 @@ PATH — prefix the build with `PATH="$HOME/.local/bin:$PATH"`.)
   LinkIcon 0.45 KiB, PlusIcon 0.35 KiB, compat.module.js 2.37 KiB
   (preact/compat, pulled in by the Heroicons components). Totals: initial
   195.90 KiB gzip, lazy 1090.40 KiB gzip, api worker 411.18 KiB gzip.
-- Type-check (`tsc --noEmit` per package; `pnpm turbo type-check` itself
-  fails on this machine because nested pnpm tries to self-install
-  pnpm@10.18.0 and hits an EPERM chown — run the per-package checks with
-  `npm_config_manage_package_manager_versions=false`) and lint
-  (`pnpm lint`) green. Note: `astro check` OOMs when a stale `apps/web/dist/`
-  is present (it type-checks the built output too) — the check was run with
-  `dist/` removed, as on a fresh checkout.
+- Type-check: `pnpm turbo type-check` passes for every package except
+  `@projektor/web`, whose `astro check` cannot run on this VM at all —
+  it aborts with a V8 heap out-of-memory (exit 134) at the default heap
+  and at 3 GB and 4 GB heaps, with and without a stale `dist/` present,
+  and the host OS kills it at a 6 GB heap (the cell's shared-memory limit
+  is ~6 GB). Five attempts, same outcome; the failure is the machine,
+  not the code (the check loads the whole app into the TS language
+  service). Substitutes run for custom.6: bare `tsc --noEmit` on the web
+  tsconfig reports only the 13 pre-existing `packages/types` errors
+  (missing Cloudflare Workers globals outside `astro check`) and zero
+  errors in any web source file; `pnpm lint` (biome) is green across 565
+  files; web tests (1125) and the production `astro build` both pass,
+  and the build is what validates the `.astro` files. The v14 note below
+  about `dist/` is superseded — removing `dist/` does not fix it here.
 - `gen:docs` run (via the `tsx scripts/...` steps directly — nested pnpm
   hits the same EPERM); idempotent on a second run, no diff.
 
@@ -147,7 +199,9 @@ scripts still run afterwards:
   (`PUBLIC_WORKSPACE_SLUG=projektor`), so it verifies the baked slug is
   present everywhere and passes as a no-op. It still fails if neither the old
   nor the new pattern is found (upstream format change).
-- `patch-web-ui.py` — Poppins font + GAMES logo, unchanged.
+- `patch-web-ui.py` — GAMES logo only (custom.6: the Poppins injection is
+  gone; the script now fails the build if "Poppins" appears anywhere in
+  the bundle).
 
 ## Migrations
 

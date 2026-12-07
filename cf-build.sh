@@ -49,7 +49,7 @@ fi
 echo "==> Baking workspace slug into the web bundle"
 python3 ./scripts/patch-web-slug.py
 
-# Kavinda's branding: Poppins font + GAMES logo as the product mark.
+# Kavinda's branding: GAMES logo as the product mark (font is Inter, self-hosted in source).
 # Runs after the slug patch; fails the build if the bundle format changed.
-echo "==> Applying branding (Poppins font + logo) to the web bundle"
+echo "==> Applying branding (logo) to the web bundle"
 python3 ./scripts/patch-web-ui.py

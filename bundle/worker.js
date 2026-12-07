@@ -50407,11 +50407,11 @@ function firstChar(value) {
 __name(firstChar, "firstChar");
 function deriveBrandMark(name) {
   const trimmed = name.trim();
-  return trimmed ? firstChar(trimmed).toUpperCase() : "P";
+  return trimmed ? firstChar(trimmed).toUpperCase() : "C";
 }
 __name(deriveBrandMark, "deriveBrandMark");
 router2.get("/brand", (c) => {
-  const name = c.env.BRAND_NAME?.trim() || "Projektor";
+  const name = c.env.BRAND_NAME?.trim() || "Cadence";
   const markOverride = c.env.BRAND_MARK?.trim();
   return c.json(
     {
@@ -51439,7 +51439,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.5" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.6" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
