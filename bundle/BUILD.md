@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.3)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.4)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -33,6 +33,27 @@ carries local changes that are not in any upstream release:
   - Resource limits D1 card: honest "not visible from inside the Worker"
     note when no size is measured (D1 exposes schema PRAGMAs only, no
     storage size), instead of implying a limit figure is a measurement
+- Comfortable spacing pass (custom.4): the default density grew one step —
+  `--space-unit` 0.5→0.625rem, `--row-py` 0.5→0.625rem, `--control-height`
+  2.25→2.5rem, `--topbar-height` 56→60px, plus roomier sidebar gutters,
+  buttons/selects (36px, 32px small) and menus. Same layout, colours,
+  Poppins/GAMES branding and hierarchy; the compact density variant is
+  unchanged as the deliberate dense opt-in. Pinned by
+  `tokens.spacing.test.ts`; the tap-target standard moved to 36px/32px.
+- Multiple assignees per issue (custom.4): `issue_assignees` join table
+  (migration 0084, backfilled from every existing `assignee_id` at position
+  0); `issues.assignee_id` stays as the first assignee, kept in sync by the
+  service on every write, so single-assignee reads keep working. API accepts
+  `assigneeIds` (max 20, each a workspace member, validated in one chunked
+  query) on create/update alongside the legacy `assigneeId` (assigneeIds
+  governs when both are present); `assignee=me` matches any assignee;
+  serializers return the `assignees` array on list/get/batch; MCP create/
+  update tools take `assigneeIds` the same way. The web Assignee field is a
+  multi-select (checkbox/tag style) in the New issue form and the issue
+  detail sidebar; list rows, backlog rows and board cards show the first
+  name + `+N` with the full set in the tooltip. Deleting an issue, project
+  or workspace removes its join rows explicitly (never relying on the FK
+  cascade).
 
 ## How it was produced
 
@@ -44,17 +65,26 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.3
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.4
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
 stages `worker.js`, `web/`, `migrations/` under `dist/release-stage/`. Those
 three were copied here verbatim.
 
-- Web tests at build time: 90 files, 1096 tests, all passed (exit 0; one
-  earlier full run had a single unreproduced jsdom/CodeMirror unhandled
-  error in MarkdownEditor.test.tsx, which did not recur).
-- API tests at build time: 133 files, 2399 tests, all passed.
+- Web tests at build time: 92 files, 1119 tests, all passed (exit 0).
+- API tests at build time: 134 files, 2415 tests, all passed (exit 0). The
+  first full run showed 5 failures in the PROJ-1018/1017/1112 round-trip and
+  shape tests — getIssue's assignees load was a separate query (3 round trips
+  instead of 2) and seeded issues carried no join row. Fixed by folding the
+  assignees SELECT into getIssue's existing batch (still 2 round trips) and
+  making `seedIssue` write the join row a created issue would have; the
+  query-plans test's expected shape now includes `assignees`. Re-run green.
+- `pnpm --filter @projektor/docs build` green (37 pages). `bundle-budget`
+  green after `--update` accepted the deliberate growth: IssueList.js
+  +1.03 KiB, IssueDetail.js +0.6 KiB, MultiSelect.js 1.26 KiB new (the new
+  multi-select), ResourceLimits.js 1.30 KiB + project-color.js 0.35 KiB new
+  (custom.1/2 chunks never baselined until now).
 - Type-check (`tsc --noEmit` per package; `pnpm turbo type-check` itself
   fails on this machine because nested pnpm tries to self-install
   pnpm@10.18.0 and hits an EPERM chown — run the per-package checks with
@@ -81,11 +111,12 @@ scripts still run afterwards:
 ## Migrations
 
 `bundle/migrations/` is the full set from `packages/db/migrations`, including
-`0083_project_color.sql` (`ALTER TABLE projects ADD COLUMN color TEXT`).
+`0083_project_color.sql` (`ALTER TABLE projects ADD COLUMN color TEXT`) and
+`0084_issue_assignees.sql` (the `issue_assignees` join table + backfill).
 `wrangler d1 migrations apply` (via `cf-deploy.sh`) applies any not yet in
 `d1_migrations`; 0083 was also applied to production D1 directly at deploy
 time (Workers Builds does not run migrations) and its tracking row inserted —
-see the deploy commit message.
+see the deploy commit message. 0084 needs the same treatment at deploy time.
 
 ## Rebuilding
 

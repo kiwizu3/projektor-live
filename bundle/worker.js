@@ -21514,6 +21514,7 @@ __export(schema_exports, {
   customFieldValues: () => customFieldValues,
   enabledPlugins: () => enabledPlugins,
   groupProjectGrants: () => groupProjectGrants,
+  issueAssignees: () => issueAssignees,
   issueComments: () => issueComments,
   issueFileClaims: () => issueFileClaims,
   issueGateRejections: () => issueGateRejections,
@@ -21704,6 +21705,10 @@ var issues = sqliteTable(
     }).notNull().default("backlog"),
     priority: text("priority", { enum: ["urgent", "high", "medium", "low", "none"] }).notNull().default("none"),
     assigneeId: text("assignee_id").references(() => users.id, { onDelete: "set null" }),
+    // Multiple assignees (Dec 2026): issueAssignees below is the source of truth
+    // for the set; assignee_id is the FIRST assignee, kept in sync by the service
+    // on every write so single-assignee reads keep working. Never write one
+    // without the other.
     labels: text("labels", { mode: "json" }).$type().notNull().$defaultFn(() => []),
     parentId: text("parent_id"),
     typeId: text("type_id").references(() => taskTypes.id, { onDelete: "set null" }),
@@ -21765,6 +21770,21 @@ var issues = sqliteTable(
     wsDoneIdx: index("idx_issues_workspace_done_at").on(t.workspaceId, t.doneAt),
     wsInReviewIdx: index("idx_issues_workspace_in_review_at").on(t.workspaceId, t.inReviewAt),
     wsNeedsAuditIdx: index("idx_issues_workspace_needs_audit").on(t.workspaceId, t.needsAudit)
+  })
+);
+var issueAssignees = sqliteTable(
+  "issue_assignees",
+  {
+    issueId: text("issue_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    workspaceId: text("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+    position: integer2("position").notNull().default(0),
+    createdAt: integer2("created_at").notNull()
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.issueId, t.userId] }),
+    issueIdx: index("issue_assignees_issue_idx").on(t.issueId),
+    userIdx: index("issue_assignees_user_idx").on(t.workspaceId, t.userId)
   })
 );
 var issueComments = sqliteTable(
@@ -22559,22 +22579,29 @@ async function visibleProjectIds(ctx) {
   return rows.map((r) => r.id);
 }
 __name(visibleProjectIds, "visibleProjectIds");
-async function requireWorkspaceMember(ctx, userId, field = "assigneeId") {
+async function requireWorkspaceMembers(ctx, userIds, field = "assigneeIds") {
+  const unique = [...new Set(userIds)];
+  if (unique.length === 0) return;
   const orm = drizzle2(ctx.db, { schema: schema_exports });
-  const member = await orm.select({ userId: schema_exports.workspaceMembers.userId }).from(schema_exports.workspaceMembers).where(
-    and(
-      eq(schema_exports.workspaceMembers.workspaceId, ctx.workspaceId),
-      eq(schema_exports.workspaceMembers.userId, userId)
+  const found = await inChunks(
+    unique,
+    (chunk2) => orm.select({ userId: schema_exports.workspaceMembers.userId }).from(schema_exports.workspaceMembers).where(
+      and(
+        eq(schema_exports.workspaceMembers.workspaceId, ctx.workspaceId),
+        inArray(schema_exports.workspaceMembers.userId, chunk2)
+      )
     )
-  ).get();
-  if (!member) {
+  );
+  const foundIds = new Set(found.map((r) => r.userId));
+  const missing = unique.find((id3) => !foundIds.has(id3));
+  if (missing) {
     throw new ValidationError({
       formErrors: [],
-      fieldErrors: { [field]: ["User is not a member of this workspace"] }
+      fieldErrors: { [field]: [`User is not a member of this workspace: ${missing}`] }
     });
   }
 }
-__name(requireWorkspaceMember, "requireWorkspaceMember");
+__name(requireWorkspaceMembers, "requireWorkspaceMembers");
 async function usersWithProjectReadAccess(ctx, projectId, userIds) {
   if (userIds.length === 0) return /* @__PURE__ */ new Set();
   const orm = drizzle2(ctx.db, { schema: schema_exports });
@@ -33925,6 +33952,7 @@ var WORKSPACE_CLEANUP_SQL = [
   "DELETE FROM wiki_fts WHERE workspace_id = ?1",
   "DELETE FROM issues_fts WHERE workspace_id = ?1",
   "DELETE FROM issue_labels WHERE workspace_id = ?1",
+  "DELETE FROM issue_assignees WHERE workspace_id = ?1",
   "DELETE FROM share_tokens WHERE workspace_id = ?1",
   `DELETE FROM wiki_revisions WHERE page_id IN (${WS_PAGES})`,
   "DELETE FROM wiki_drafts WHERE workspace_id = ?1",
@@ -35576,6 +35604,7 @@ var PROJECT_CLEANUP_SQL = [
   // Issue dependents.
   "DELETE FROM issues_fts WHERE rowid IN (SELECT search_rowid FROM issues WHERE project_id = ?1 AND workspace_id = ?2)",
   `DELETE FROM issue_labels WHERE issue_id IN (${ISSUES_OF_PROJECT})`,
+  `DELETE FROM issue_assignees WHERE issue_id IN (${ISSUES_OF_PROJECT})`,
   `DELETE FROM issue_comments WHERE issue_id IN (${ISSUES_OF_PROJECT})`,
   `DELETE FROM issue_links WHERE source_issue_id IN (${ISSUES_OF_PROJECT}) OR target_issue_id IN (${ISSUES_OF_PROJECT})`,
   `DELETE FROM custom_field_values WHERE issue_id IN (${ISSUES_OF_PROJECT})
@@ -40731,6 +40760,8 @@ var ISSUE_FIELD_NAMES = [
   "priority",
   "assignee_id",
   "assignee_name",
+  // Multiple assignees (Dec 2026): the full set as [{id, name}] in display order.
+  "assignees",
   "labels",
   "parent_id",
   "parent_ref",
@@ -40857,6 +40888,8 @@ function summarize(issue2) {
   if (parent != null) out.parent = parent;
   const assignee = issue2.assignee_name ?? issue2.assignee_id;
   if (assignee != null) out.assignee = assignee;
+  const assignees = Array.isArray(issue2.assignees) ? issue2.assignees.map((a) => a.name ?? a.id) : [];
+  if (assignees.length > 1) out.assignees = assignees;
   out.updated = issue2.updated_at;
   if (issue2.rollup && !isZeroRollup(issue2.rollup)) out.rollup = issue2.rollup;
   if (typeof issue2.body === "string") out.body = issue2.body;
@@ -40894,6 +40927,7 @@ function shapeIssue(issue2, opts = {}) {
     delete out.assignee_id;
     delete out.assignee_name;
   }
+  if (isEmptyArray(out.assignees)) delete out.assignees;
   if (out.needs_audit === false || out.needs_audit === 0) delete out.needs_audit;
   for (const key of NULLABLE_DEFAULT_KEYS) if (out[key] == null || out[key] === "") delete out[key];
   for (const key of INTERNAL_ID_KEYS) delete out[key];
@@ -41434,6 +41468,9 @@ var CreateIssueSchema = external_exports.object({
   statusId: TaxonomyIdSchema.nullable().optional(),
   priority: PriorityEnum.optional(),
   assigneeId: external_exports.string().uuid().optional(),
+  // Multiple assignees (Dec 2026): the full set, in display order. When
+  // present it governs — a lone assigneeId is treated as a one-element set.
+  assigneeIds: external_exports.array(external_exports.string().uuid()).max(20).optional().meta({ description: "UUIDs of the users to assign, in display order (max 20)" }),
   sprintId: external_exports.string().uuid().optional(),
   type: external_exports.string().min(1).optional(),
   labels: external_exports.array(external_exports.string().max(50)).max(20).optional(),
@@ -41462,6 +41499,10 @@ var UpdateIssueSchema = external_exports.object({
   statusId: TaxonomyIdSchema.nullable().optional(),
   priority: PriorityEnum.optional(),
   assigneeId: external_exports.string().uuid().nullable().optional(),
+  // Multiple assignees (Dec 2026): replaces the whole set when present (an
+  // empty array clears all assignees); a lone assigneeId is treated as a
+  // one-element set. issues.assignee_id is kept as the first element.
+  assigneeIds: external_exports.array(external_exports.string().uuid()).max(20).optional().meta({ description: "UUIDs of the users to assign, in display order (max 20); [] clears" }),
   sprintId: external_exports.string().uuid().nullable().optional(),
   labels: external_exports.array(external_exports.string().max(50)).max(20).optional(),
   parentId: external_exports.string().nullable().optional(),
@@ -42354,7 +42395,12 @@ function addAssociationFilters(conditions, ctx, filters) {
   const { projectId, assignee, parentId, noParent, typeId, excludeTypeIds, sprintId } = filters;
   if (projectId) conditions.push(eq(schema_exports.issues.projectId, projectId));
   if (assignee)
-    conditions.push(eq(schema_exports.issues.assigneeId, assignee === "me" ? ctx.userId : assignee));
+    conditions.push(
+      sql`EXISTS (SELECT 1 FROM issue_assignees
+				WHERE issue_id = ${schema_exports.issues.id}
+				AND user_id = ${assignee === "me" ? ctx.userId : assignee}
+				AND workspace_id = ${ctx.workspaceId})`
+    );
   if (parentId) conditions.push(eq(schema_exports.issues.parentId, parentId));
   if (noParent) conditions.push(isNull(schema_exports.issues.parentId));
   if (typeId) conditions.push(eq(schema_exports.issues.typeId, typeId));
@@ -42471,12 +42517,13 @@ async function listIssues(ctx, raw2, opts = {}) {
   const lastItem = items[items.length - 1];
   const nextCursor = hasMore && lastItem ? `${lastItem.created_at}:${lastItem.id}` : null;
   const issueIds = items.map((i2) => i2.id);
-  const [customFieldsByIssue, rollupsByParent, joined] = await Promise.all([
+  const [customFieldsByIssue, rollupsByParent, joined, assigneesByIssue] = await Promise.all([
     opts.customFields === false ? null : batchLoadCustomFields(ctx.db, ctx.workspaceId, issueIds),
     // PROJ-441: computed in one grouped query for the whole page, rather than the
     // frontend fanning out a getIssue call per row.
     filters.includeRollups ? computeChildRollupsForParents(ctx, orm, issueIds) : null,
-    loadPageLookups(ctx, orm, items)
+    loadPageLookups(ctx, orm, items),
+    loadAssigneesByIssue(ctx, orm, issueIds)
   ]);
   const itemsWithFields = items.map((i2) => {
     const { body: _body, ...rest2 } = i2;
@@ -42486,6 +42533,9 @@ async function listIssues(ctx, raw2, opts = {}) {
     const item = {
       ...rest2,
       assignee_name: i2.assignee_id ? joined.users.get(i2.assignee_id) ?? null : null,
+      // Multiple assignees (Dec 2026): the full set, in display order.
+      // assignee_id/assignee_name stay as the first assignee for old readers.
+      assignees: assigneesByIssue.get(i2.id) ?? [],
       project_key: project?.key ?? null,
       project_name: project?.name ?? null,
       type_key: type?.key ?? null,
@@ -42591,6 +42641,52 @@ async function loadPageLookups(ctx, orm, items) {
   };
 }
 __name(loadPageLookups, "loadPageLookups");
+function normalizeAssigneeIds(data) {
+  if (data.assigneeIds !== void 0) return [...new Set(data.assigneeIds)];
+  if ("assigneeId" in data) return data.assigneeId ? [data.assigneeId] : [];
+  return void 0;
+}
+__name(normalizeAssigneeIds, "normalizeAssigneeIds");
+async function loadAssigneesByIssue(ctx, orm, issueIds) {
+  const byIssue = /* @__PURE__ */ new Map();
+  if (issueIds.length === 0) return byIssue;
+  const rows = await inChunks(
+    [...issueIds],
+    (chunk2) => orm.select({
+      issueId: schema_exports.issueAssignees.issueId,
+      position: schema_exports.issueAssignees.position,
+      id: schema_exports.users.id,
+      name: schema_exports.users.name
+    }).from(schema_exports.issueAssignees).innerJoin(schema_exports.users, eq(schema_exports.issueAssignees.userId, schema_exports.users.id)).where(
+      and(
+        inArray(schema_exports.issueAssignees.issueId, chunk2),
+        eq(schema_exports.issueAssignees.workspaceId, ctx.workspaceId)
+      )
+    )
+  );
+  for (const row of rows.sort((a, b) => a.position - b.position)) {
+    const list3 = byIssue.get(row.issueId) ?? [];
+    list3.push({ id: row.id, name: row.name });
+    byIssue.set(row.issueId, list3);
+  }
+  return byIssue;
+}
+__name(loadAssigneesByIssue, "loadAssigneesByIssue");
+function buildAssigneeSetStatements(ctx, issueId2, assigneeIds) {
+  const statements = [
+    ctx.db.prepare("DELETE FROM issue_assignees WHERE issue_id = ? AND workspace_id = ?").bind(issueId2, ctx.workspaceId)
+  ];
+  const nowTs = now();
+  for (const [position, userId] of assigneeIds.entries()) {
+    statements.push(
+      ctx.db.prepare(
+        "INSERT INTO issue_assignees (issue_id, user_id, workspace_id, position, created_at) VALUES (?, ?, ?, ?, ?)"
+      ).bind(issueId2, userId, ctx.workspaceId, position, nowTs)
+    );
+  }
+  return statements;
+}
+__name(buildAssigneeSetStatements, "buildAssigneeSetStatements");
 function parentRefColumn(ctx) {
   const visible = visibleProjectPredicate(ctx, sql.raw("pi.project_id"));
   return sql`(SELECT pp.key || '-' || pi.number FROM issues pi
@@ -42692,7 +42788,7 @@ async function getIssue(ctx, raw2) {
   const issueRecord = issue2;
   const issueId2 = issueRecord.id;
   const childVisible = visibleProjectSqlFragment(ctx, "c.project_id");
-  const [childResult, customFieldResult, linkResult] = await ctx.db.batch([
+  const [childResult, customFieldResult, linkResult, assigneeResult] = await ctx.db.batch([
     // PROJ-1029: only children in projects the caller can see are counted.
     ctx.db.prepare(
       // PROJ-1099: pinned to issues_parent_idx. Without stats SQLite picks a
@@ -42707,13 +42803,22 @@ async function getIssue(ctx, raw2) {
 				JOIN custom_field_definitions d ON d.id = v.field_id
 				WHERE v.issue_id = ? AND d.workspace_id = ?`
     ).bind(issueId2, ctx.workspaceId),
-    buildLinksForIssueStatement(ctx, issueId2)
+    buildLinksForIssueStatement(ctx, issueId2),
+    // Multiple assignees (Dec 2026): folded into this batch (PROJ-1018) —
+    // a separate query here would make getIssue a 3-round-trip read.
+    ctx.db.prepare(
+      `SELECT a.user_id AS id, u.name AS name FROM issue_assignees a
+				JOIN users u ON u.id = a.user_id
+				WHERE a.issue_id = ? AND a.workspace_id = ? ORDER BY a.position`
+    ).bind(issueId2, ctx.workspaceId)
   ]);
   return {
     ...issueRecord,
     rollup: computeChildRollup(childResult.results),
     links: mapLinksForIssue(issueId2, linkResult.results),
     customFields: customFieldResult.results,
+    // Multiple assignees (Dec 2026): the full set, in display order.
+    assignees: assigneeResult.results,
     url: buildIssueUrl(issueRecord)
   };
 }
@@ -42770,7 +42875,10 @@ async function getIssuesBatch(ctx, raw2) {
       return orm.select(issueColumns(ctx)).from(schema_exports.issues).leftJoin(schema_exports.projects, eq(schema_exports.issues.projectId, schema_exports.projects.id)).leftJoin(schema_exports.taskTypes, eq(schema_exports.issues.typeId, schema_exports.taskTypes.id)).leftJoin(schema_exports.taskStatuses, eq(schema_exports.issues.statusId, schema_exports.taskStatuses.id)).where(and(...conditions));
     });
     const issueIds = rows.map((r) => r.id);
-    const customFieldsByIssue = await batchLoadCustomFields(ctx.db, ctx.workspaceId, issueIds);
+    const [customFieldsByIssue, assigneesByIssue] = await Promise.all([
+      batchLoadCustomFields(ctx.db, ctx.workspaceId, issueIds),
+      loadAssigneesByIssue(ctx, orm, issueIds)
+    ]);
     rowsById = new Map(
       rows.map((r) => {
         const { body: body2, ...withoutBody } = r;
@@ -42780,6 +42888,8 @@ async function getIssuesBatch(ctx, raw2) {
           {
             ...base20,
             customFields: customFieldsByIssue[r.id] ?? [],
+            // Multiple assignees (Dec 2026): the full set, in display order.
+            assignees: assigneesByIssue.get(r.id) ?? [],
             url: buildIssueUrl(r)
           }
         ];
@@ -42984,10 +43094,15 @@ async function prepareCreateIssue(ctx, raw2, checkedProjectId, roles) {
   const parentId = result.data.parentId ? await resolveIssueIdParam(ctx, result.data.parentId) : result.data.parentId;
   const typeId = await resolveTypeNameParam(ctx, result.data.type, result.data.typeId);
   const data = { ...result.data, projectId, parentId, typeId };
-  const { title: title2, body: body2, priority, assigneeId, labels, agentSessionId, completionReport, comment } = data;
+  const { title: title2, body: body2, priority, labels, agentSessionId, completionReport, comment } = data;
+  const assigneeIds = normalizeAssigneeIds(data);
   if (projectId !== checkedProjectId) await requireProjectWrite(ctx, projectId);
-  if (assigneeId) {
-    await requireWorkspaceMember(ctx, assigneeId);
+  if (assigneeIds && assigneeIds.length > 0) {
+    await requireWorkspaceMembers(
+      ctx,
+      assigneeIds,
+      data.assigneeIds !== void 0 ? "assigneeIds" : "assigneeId"
+    );
   }
   if (data.sprintId) {
     await validateSprintForProject(ctx, data.sprintId, projectId);
@@ -43074,7 +43189,7 @@ async function prepareCreateIssue(ctx, raw2, checkedProjectId, roles) {
       resolvedStatusId,
       resolvedStatusCategory,
       priority,
-      assigneeId: assigneeId ?? null,
+      assigneeId: assigneeIds?.[0] ?? null,
       sprintId: data.sprintId ?? null,
       labels: labels ?? [],
       parentId: parentId ?? null,
@@ -43084,6 +43199,7 @@ async function prepareCreateIssue(ctx, raw2, checkedProjectId, roles) {
     }),
     ...buildFtsInsertStatements2(ctx, id3, title2, resolvedBody),
     ...buildLabelIndexStatements(ctx, id3, labels ?? [], false),
+    ...assigneeIds !== void 0 ? buildAssigneeSetStatements(ctx, id3, assigneeIds) : [],
     ...buildCustomFieldUpsertStatements(ctx.db, id3, cfWrites),
     buildActivityInsertStatement(ctx, orm, {
       entityType: "issue",
@@ -43492,6 +43608,7 @@ function buildUpdateDiffRefs(data) {
   const diff = {};
   if ("statusId" in data) diff.statusId = data.statusId ?? null;
   if ("assigneeId" in data) diff.assigneeId = data.assigneeId ?? null;
+  if (data.assigneeIds !== void 0) diff.assigneeIds = data.assigneeIds;
   if ("sprintId" in data) diff.sprintId = data.sprintId ?? null;
   if ("parentId" in data) diff.parentId = data.parentId ?? null;
   if ("typeId" in data) diff.typeId = data.typeId ?? null;
@@ -43621,13 +43738,18 @@ async function updateIssue(ctx, rawId, raw2) {
       )
     )
   };
+  const resolvedAssigneeIds = normalizeAssigneeIds(data);
   const [parentCheck, existingRead, assigneeCheck, customFieldsRead] = await Promise.allSettled([
     "parentId" in data && data.parentId ? validateParent(ctx, data.parentId, id3) : void 0,
     fetchExistingForUpdate(ctx, orm, id3),
-    // PROJ-785: a non-null assigneeId must be a member of this workspace —
-    // otherwise we'd persist a dangling or wrong-workspace user reference. `null`
-    // (clearing the assignee) and "not provided" (key absent) both skip this.
-    "assigneeId" in data && data.assigneeId ? requireWorkspaceMember(ctx, data.assigneeId) : void 0,
+    // PROJ-785: every assignee must be a member of this workspace — otherwise
+    // we'd persist a dangling or wrong-workspace user reference. `[]` (clearing
+    // all assignees) and "not provided" (key absent) both skip this.
+    resolvedAssigneeIds && resolvedAssigneeIds.length > 0 ? requireWorkspaceMembers(
+      ctx,
+      resolvedAssigneeIds,
+      "assigneeIds" in data ? "assigneeIds" : "assigneeId"
+    ) : void 0,
     // PROJ-870: custom-field writes are validated (read) before the batch; the upserts
     // themselves are built as statements and folded into it below.
     data.customFields && Object.keys(data.customFields).length > 0 ? validateCustomFields(ctx.db, ctx.workspaceId, data.customFields) : []
@@ -43646,6 +43768,13 @@ async function updateIssue(ctx, rawId, raw2) {
     if (!canWriteProject(projRole)) throw new ForbiddenError("Insufficient permissions");
   }
   settledValue(assigneeCheck);
+  if (resolvedAssigneeIds !== void 0) {
+    data = {
+      ...data,
+      assigneeIds: resolvedAssigneeIds,
+      assigneeId: resolvedAssigneeIds[0] ?? null
+    };
+  }
   if ("sprintId" in data && data.sprintId) {
     await validateSprintForProject(ctx, data.sprintId, existing.projectId);
   }
@@ -43681,6 +43810,9 @@ async function updateIssue(ctx, rawId, raw2) {
   }
   if (data.labels !== void 0) {
     statements.push(...buildLabelIndexStatements(ctx, id3, data.labels, true));
+  }
+  if (resolvedAssigneeIds !== void 0) {
+    statements.push(...buildAssigneeSetStatements(ctx, id3, resolvedAssigneeIds));
   }
   statements.push(...buildCustomFieldUpsertStatements(ctx.db, id3, cfWrites));
   if ((recordCompletionReport || reviseCompletionReport) && data.completionReport) {
@@ -43863,6 +43995,9 @@ async function deleteIssue(ctx, rawId) {
   const deleteStatements = [
     ctx.db.prepare(`DELETE FROM issues_fts WHERE rowid = ${FTS_ROWID_OF_ISSUE}`).bind(id3, ctx.workspaceId),
     ctx.db.prepare("DELETE FROM issue_labels WHERE issue_id = ? AND workspace_id = ?").bind(id3, ctx.workspaceId),
+    // Multiple assignees (Dec 2026): the join rows go with the issue — never
+    // rely on the FK cascade (PROJ-407/918).
+    ctx.db.prepare("DELETE FROM issue_assignees WHERE issue_id = ? AND workspace_id = ?").bind(id3, ctx.workspaceId),
     toD1Statement4(
       ctx,
       orm.delete(schema_exports.issues).where(and(eq(schema_exports.issues.id, id3), eq(schema_exports.issues.workspaceId, ctx.workspaceId))).toSQL()
@@ -47184,7 +47319,14 @@ __name(shapePrioritized, "shapePrioritized");
 var createIssueInput = CreateIssueSchema.extend({
   projectId: d(external_exports.string(), "UUID of the project, or a project key like PROJ"),
   statusId: d(CreateIssueSchema.shape.statusId, "UUID of the task status to assign"),
-  assigneeId: d(CreateIssueSchema.shape.assigneeId, "UUID of the user to assign"),
+  assigneeId: d(
+    CreateIssueSchema.shape.assigneeId,
+    "UUID of the user to assign (shorthand for a one-element assigneeIds)"
+  ),
+  assigneeIds: d(
+    CreateIssueSchema.shape.assigneeIds,
+    "UUIDs of the users to assign, in display order (max 20); governs when present"
+  ),
   parentId: d(
     CreateIssueSchema.shape.parentId,
     "UUID of the parent issue, or a ref like PROJ-42 (optional; max depth 5)"
@@ -51297,7 +51439,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.3" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.4" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
