@@ -12,7 +12,7 @@ index 91c1d4f..3552055 100644
  (Hono, D1, KV, R2) in your own account: no servers, no containers, and reachable from any
  machine an agent runs on.
 diff --git a/apps/api/src/index.ts b/apps/api/src/index.ts
-index af84642..972e313 100644
+index af84642..4ce9563 100644
 --- a/apps/api/src/index.ts
 +++ b/apps/api/src/index.ts
 @@ -47,6 +47,7 @@ import { playbooksRouter } from "./routes/playbooks";
@@ -23,7 +23,22 @@ index af84642..972e313 100644
  import { shareIssuesRouter, sharePublicRouter } from "./routes/share";
  import { sprintsRouter } from "./routes/sprints";
  import { taskStatusesRouter } from "./routes/task-statuses";
-@@ -285,6 +286,7 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
+@@ -162,11 +163,12 @@ app.get("/bootstrap", async (c) => {
+ 	const email = c.env.DEV_USER_EMAIL ?? "admin@projektor.dev";
+ 	const now = Math.floor(Date.now() / 1000);
+ 
+-	// Upsert user
++	// Upsert user (dev bootstrap only). Same rule as upsertUserByEmail: a stored
++	// display name is authoritative, so the conflict arm inserts nothing.
+ 	const userId = crypto.randomUUID();
+ 	await c.env.DB.prepare(
+ 		`INSERT INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)
+-     ON CONFLICT(email) DO UPDATE SET name = excluded.name`
++     ON CONFLICT(email) DO NOTHING`
+ 	)
+ 		.bind(userId, email, email.split("@")[0], now)
+ 		.run();
+@@ -285,6 +287,7 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
  app.use("/api/issue-leases/*", authMiddleware, workspaceMiddleware);
  app.use("/api/tool-usage", authMiddleware, workspaceMiddleware);
  app.use("/api/tool-usage/*", authMiddleware, workspaceMiddleware);
@@ -31,7 +46,7 @@ index af84642..972e313 100644
  app.use("/api/agent-messages/*", authMiddleware, workspaceMiddleware);
  app.use("/api/feedback-sources/*", authMiddleware, workspaceMiddleware);
  // No workspaceMiddleware: the workflow spec is global, not workspace-scoped.
-@@ -343,6 +345,7 @@ app.route("/api/issue-leases", issueLeasesRouter);
+@@ -343,6 +346,7 @@ app.route("/api/issue-leases", issueLeasesRouter);
  app.route("/api/agent-messages", agentMessagesRouter);
  app.route("/api/workflow", workflowRouter);
  app.route("/api/playbooks", playbooksRouter);
@@ -110,6 +125,26 @@ index 0c3710c..79bdc66 100644
  	if (out.needs_audit === false || out.needs_audit === 0) delete out.needs_audit;
  	for (const key of NULLABLE_DEFAULT_KEYS) if (out[key] == null || out[key] === "") delete out[key];
  	for (const key of INTERNAL_ID_KEYS) delete out[key];
+diff --git a/apps/api/src/middleware/auth.ts b/apps/api/src/middleware/auth.ts
+index b7ea035..43acc69 100644
+--- a/apps/api/src/middleware/auth.ts
++++ b/apps/api/src/middleware/auth.ts
+@@ -652,11 +652,14 @@ async function upsertUserByEmail(
+ 	const name = email.split("@")[0];
+ 	const now = Math.floor(Date.now() / 1000);
+ 
++	// A stored display name is authoritative: a rename (e.g. kiwiyaaa -> Kiwi)
++	// must survive the next login, so the conflict arm inserts nothing.
++	// New users still get the email-prefix name from the INSERT itself.
+ 	await db
+ 		.prepare(
+ 			`INSERT INTO users (id, email, name, created_at)
+      VALUES (?, ?, ?, ?)
+-     ON CONFLICT(email) DO UPDATE SET name = excluded.name`
++     ON CONFLICT(email) DO NOTHING`
+ 		)
+ 		.bind(id, email, name, now)
+ 		.run();
 diff --git a/apps/api/src/openapi.ts b/apps/api/src/openapi.ts
 index 7092def..d1181bd 100644
 --- a/apps/api/src/openapi.ts
@@ -1133,6 +1168,83 @@ index bf65012..43d79b5 100644
  	"issue_comments -> issues (CASCADE)": {
  		cleanedBy: ["services/issues.ts#deleteIssue", "services/projects.ts#PROJECT_CLEANUP_SQL"],
  	},
+diff --git a/apps/api/src/test/auth.test.ts b/apps/api/src/test/auth.test.ts
+index 430bff2..e4734bc 100644
+--- a/apps/api/src/test/auth.test.ts
++++ b/apps/api/src/test/auth.test.ts
+@@ -1522,3 +1522,72 @@ describe("PROJ-979: Access service-token JWT alongside a pk_ token", () => {
+ 		expect(res.status).toBe(401);
+ 	});
+ });
++
++// ---------------------------------------------------------------------------
++// Display-name rename survives re-login (Dec 2026): upsertUserByEmail used to
++// run ON CONFLICT(email) DO UPDATE SET name = excluded.name, so every login
++// after the caches expired overwrote a renamed display name (e.g. Kiwi) with
++// the email prefix (kiwiyaaa). The conflict arm is now DO NOTHING: a stored
++// name is authoritative, new users still get the email-prefix default.
++// ---------------------------------------------------------------------------
++
++describe("renamed display name survives re-login", () => {
++	it("second CF Access login keeps the renamed name after both caches expire", async () => {
++		const keyPair = (await crypto.subtle.generateKey(
++			{
++				name: "RSASSA-PKCS1-v1_5",
++				modulusLength: 2048,
++				publicExponent: new Uint8Array([1, 0, 1]),
++				hash: "SHA-256",
++			},
++			true,
++			["sign", "verify"]
++		)) as CryptoKeyPair;
++		const publicJwk = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as JsonWebKey;
++
++		const domain = "test-rename.example.com";
++		const audience = "rename-audience";
++		const email = `kiwiyaaa-${crypto.randomUUID().slice(0, 8)}@example.com`;
++
++		env.CF_ACCESS_TEAM_DOMAIN = domain;
++		env.CF_ACCESS_AUDIENCE = audience;
++		await env.KV.put("cf-access-certs", JSON.stringify([publicJwk]));
++
++		const jwt = await signTestJwt(keyPair.privateKey, {
++			exp: Math.floor(Date.now() / 1000) + 3600,
++			aud: audience,
++			iss: `https://${domain}`,
++			email,
++		});
++
++		const first = await SELF.fetch("http://localhost/auth/me", {
++			headers: { "Cf-Access-Jwt-Assertion": jwt },
++		});
++		expect(first.status).toBe(200);
++		const firstBody = (await first.json()) as {
++			user: { id: string; email: string; name: string };
++		};
++		expect(firstBody.user.email).toBe(email);
++		// First login provisions the user with the email-prefix default.
++		expect(firstBody.user.name).toBe(email.split("@")[0]);
++
++		// Rename the display name directly in D1, as the rename flow does.
++		await env.DB.prepare("UPDATE users SET name = ? WHERE email = ?").bind("Kiwi", email).run();
++
++		// Expire both caches so the second login re-runs the D1 upsert path —
++		// the in-memory cache (5 min) and the KV entry (5 min) would otherwise
++		// serve the pre-rename row without touching D1 at all.
++		resetAuthCachesForTests();
++		await env.KV.delete(`user-by-email:${email}`);
++
++		const second = await SELF.fetch("http://localhost/auth/me", {
++			headers: { "Cf-Access-Jwt-Assertion": jwt },
++		});
++		expect(second.status).toBe(200);
++		const secondBody = (await second.json()) as {
++			user: { id: string; email: string; name: string };
++		};
++		expect(secondBody.user.id).toBe(firstBody.user.id);
++		expect(secondBody.user.name).toBe("Kiwi");
++	});
++});
 diff --git a/apps/api/src/test/helpers.ts b/apps/api/src/test/helpers.ts
 index 22b2034..bb916b2 100644
 --- a/apps/api/src/test/helpers.ts
@@ -2119,6 +2231,247 @@ index edffb3f..b82f795 100644
 @@ -1 +1 @@
 -{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, archived state, or epic-closing behaviour (owner/admin only)","params":["name","key","description","agentWipLimit","archived","epicAutoClose","id"]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
 +{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","assigneeIds","sprintId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","assigneeIds","sprintId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit","color"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin o…","params":["name","key","description","agentWipLimit","color","archived","epicAutoClose","id"]}]},"resource-limits":{"keywords":["cloudflare","limits","usage","quota","free plan","d1","kv","r2"],"ops":[{"id":"get_resource_limits","tier":"read","summary":"Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1,…","params":[]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
+diff --git a/apps/web/astro.config.mjs b/apps/web/astro.config.mjs
+index 1edacee..522546c 100644
+--- a/apps/web/astro.config.mjs
++++ b/apps/web/astro.config.mjs
+@@ -21,6 +21,40 @@ function collectLazyOnlyChunks() {
+   };
+ }
+ 
++// @heroicons/react must be bundled (not left external) in the SSR/prerender
++// build: left external, Node resolves its `react` import to real React at
++// prerender time, and React forwardRef objects are not valid Preact VNodes
++// (prerender fails with "[object Object] is not a valid HTML tag name").
++// Bundled, the preact compat alias rewrites that import to preact/compat.
++// Top-level vite.ssr.noExternal does NOT reach the prerender environment in
++// this Astro/Vite version, so this hook targets both environments directly.
++// (react/react-dom are listed too: @astrojs/preact's own configEnvironment
++// hook only sets noExternal when none is set, so merging the full list here
++// keeps its entries from being dropped regardless of hook order.)
++function heroiconsSsrPlugin() {
++  return {
++    name: 'projektor:heroicons-ssr',
++    configEnvironment(environmentName, options) {
++      if (environmentName !== 'ssr' && environmentName !== 'prerender') return;
++      const wanted = [
++        '@heroicons/react',
++        'react',
++        'react-dom',
++        'react-dom/test-utils',
++        'react/jsx-runtime',
++      ];
++      const existing = options.resolve?.noExternal;
++      return {
++        resolve: {
++          noExternal: Array.isArray(existing)
++            ? [...new Set([...existing, ...wanted])]
++            : wanted,
++        },
++      };
++    },
++  };
++}
++
+ export default defineConfig({
+   output: 'static',
+   // No `security.csp` here on purpose (PROJ-645). Astro's built-in CSP emits a <meta>
+@@ -35,7 +69,12 @@ export default defineConfig({
+     '/projects': '/',
+   },
+   integrations: [
+-    preact(),
++    preact({
++      // compat: alias react/react-dom to preact/compat so React component
++      // libraries (e.g. @heroicons/react) render as Preact VNodes instead of
++      // bundling real React next to Preact.
++      compat: true,
++    }),
+     VitePWA({
+       registerType: 'autoUpdate',
+       manifest: false,
+@@ -79,7 +118,7 @@ export default defineConfig({
+   vite: {
+     // Tailwind v4 is a Vite plugin rather than an Astro integration; @astrojs/tailwind is
+     // deprecated and was the only thing pinning astro to 5 (PROJ-302).
+-    plugins: [tailwindcss(), collectLazyOnlyChunks()],
++    plugins: [tailwindcss(), collectLazyOnlyChunks(), heroiconsSsrPlugin()],
+     build: {
+       rollupOptions: {
+         output: {
+diff --git a/apps/web/package.json b/apps/web/package.json
+index 9eac6e6..a42ac89 100644
+--- a/apps/web/package.json
++++ b/apps/web/package.json
+@@ -20,6 +20,7 @@
+ 		"@codemirror/lang-markdown": "^6.5.2",
+ 		"@codemirror/state": "^6.7.1",
+ 		"@codemirror/view": "^6.43.8",
++		"@heroicons/react": "^2.2.0",
+ 		"@preact/signals": "^2.11.1",
+ 		"@projektor/types": "workspace:*",
+ 		"astro": "^7.2.1",
+@@ -36,6 +37,7 @@
+ 		"@tailwindcss/typography": "^0.5.20",
+ 		"@tailwindcss/vite": "^4.3.3",
+ 		"@testing-library/preact": "^3.2.0",
++		"@types/react": "^19.3.3",
+ 		"@vite-pwa/astro": "^1.2.0",
+ 		"@vitest/coverage-v8": "^4.1.10",
+ 		"jsdom": "^30.0.1",
+diff --git a/apps/web/src/islands/AccessPending.tsx b/apps/web/src/islands/AccessPending.tsx
+index b6cf2e5..326b4ea 100644
+--- a/apps/web/src/islands/AccessPending.tsx
++++ b/apps/web/src/islands/AccessPending.tsx
+@@ -1,3 +1,4 @@
++import { LockClosedIcon } from "@heroicons/react/24/outline";
+ // PROJ-315: shared empty-state shown when a non-admin caller has no project
+ // access yet. Rendered by ProjectList, IssueList, and WikiPage in place of their
+ // normal empty list so the surface reads as "waiting on an admin", not "empty".
+@@ -14,7 +15,7 @@ export default function AccessPending() {
+ 					"border border-border text-2xl"
+ 				}
+ 			>
+-				🔒
++				<LockClosedIcon className="h-6 w-6" aria-hidden="true" />
+ 			</div>
+ 			<h2 class="m-0 text-lg font-semibold text-text-base">Access pending</h2>
+ 			<p class="m-0 text-sm text-text-muted">
+diff --git a/apps/web/src/islands/AccountMenu.tsx b/apps/web/src/islands/AccountMenu.tsx
+index 826b7cf..585e8fd 100644
+--- a/apps/web/src/islands/AccountMenu.tsx
++++ b/apps/web/src/islands/AccountMenu.tsx
+@@ -1,3 +1,4 @@
++import { ChevronDownIcon } from "@heroicons/react/24/outline";
+ import { useEffect, useId, useRef, useState } from "preact/hooks";
+ import { apiFetch } from "../utils/api-client";
+ import { clearAllDrafts } from "../utils/drafts";
+@@ -308,7 +309,7 @@ export function AccountMenu({ workspaceSlug }: Props) {
+ 				</span>
+ 				<span class="account-menu-name">{user.name || user.email}</span>
+ 				<span class="account-menu-caret" aria-hidden="true">
+-					▾
++					<ChevronDownIcon className="h-4 w-4" aria-hidden="true" />
+ 				</span>
+ 			</button>
+ 			{open && popoverPos && (
+diff --git a/apps/web/src/islands/EpicList.test.tsx b/apps/web/src/islands/EpicList.test.tsx
+index 4162b82..f8805fd 100644
+--- a/apps/web/src/islands/EpicList.test.tsx
++++ b/apps/web/src/islands/EpicList.test.tsx
+@@ -383,15 +383,14 @@ describe("EpicList — priority sort", () => {
+ 		const header = screen.getByRole("columnheader", { name: /Priority/i });
+ 
+ 		// Before clicking: no indicator
+-		expect(header.textContent).not.toContain("↑");
+-		expect(header.textContent).not.toContain("↓");
++		expect(header.querySelector("svg")).toBeNull();
+ 
+-		// After first click: ascending indicator
++		// After first click: ascending indicator (ArrowUpIcon)
+ 		fireEvent.click(header);
+-		expect(header.textContent).toContain("↑");
++		expect(header.querySelector("svg path")?.getAttribute("d")).toContain("M4.5 10.5");
+ 
+-		// After second click: descending indicator
++		// After second click: descending indicator (ArrowDownIcon)
+ 		fireEvent.click(header);
+-		expect(header.textContent).toContain("↓");
++		expect(header.querySelector("svg path")?.getAttribute("d")).toContain("M19.5 13.5");
+ 	});
+ });
+diff --git a/apps/web/src/islands/EpicList.tsx b/apps/web/src/islands/EpicList.tsx
+index 74e671b..c431a93 100644
+--- a/apps/web/src/islands/EpicList.tsx
++++ b/apps/web/src/islands/EpicList.tsx
+@@ -1,3 +1,4 @@
++import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "@heroicons/react/24/outline";
+ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+ import { useCurrentProject } from "../lib/project-context";
+ import { statusDisplayName } from "../lib/status";
+@@ -118,7 +119,15 @@ function computeDerivedStatuses(epics: readonly Issue[]): TaskStatus[] {
+ 
+ function sortIndicator(key: SortKey, sortBy: SortKey, sortDir: "asc" | "desc") {
+ 	if (sortBy !== key) return null;
+-	return <span class="ml-1 opacity-60">{sortDir === "asc" ? "↑" : "↓"}</span>;
++	return (
++		<span class="ml-1 inline-flex opacity-60">
++			{sortDir === "asc" ? (
++				<ArrowUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
++			) : (
++				<ArrowDownIcon className="h-3.5 w-3.5" aria-hidden="true" />
++			)}
++		</span>
++	);
+ }
+ 
+ interface EpicListHeaderProps {
+@@ -156,7 +165,7 @@ function EpicListHeader(props: EpicListHeaderProps) {
+ 			/>
+ 			{props.epicTypeId && (
+ 				<Button variant="primary" size="sm" onClick={props.onOpenCreate}>
+-					+ New epic
++					<PlusIcon className="h-4 w-4" aria-hidden="true" /> New epic
+ 				</Button>
+ 			)}
+ 		</div>
+diff --git a/apps/web/src/islands/FeedbackSourceGrid.tsx b/apps/web/src/islands/FeedbackSourceGrid.tsx
+index 4c16e62..3a7dc33 100644
+--- a/apps/web/src/islands/FeedbackSourceGrid.tsx
++++ b/apps/web/src/islands/FeedbackSourceGrid.tsx
+@@ -1,3 +1,4 @@
++import { PlusIcon } from "@heroicons/react/24/outline";
+ import { useCallback, useEffect, useState } from "preact/hooks";
+ import {
+ 	currentProject,
+@@ -67,7 +68,7 @@ function NewSourceCard({ onClick }: { onClick: () => void }) {
+ 			onClick={onClick}
+ 			class={`${CARD_CLASS} items-center justify-center text-text-muted font-medium min-h-[104px] cursor-pointer`}
+ 		>
+-			+ New source
++			<PlusIcon className="h-4 w-4" aria-hidden="true" /> New source
+ 		</button>
+ 	);
+ }
+diff --git a/apps/web/src/islands/FeedbackSourceSettings.tsx b/apps/web/src/islands/FeedbackSourceSettings.tsx
+index 650f1f9..cb05b06 100644
+--- a/apps/web/src/islands/FeedbackSourceSettings.tsx
++++ b/apps/web/src/islands/FeedbackSourceSettings.tsx
+@@ -1,3 +1,4 @@
++import { ExclamationTriangleIcon } from "@heroicons/react/24/outline";
+ import { useState } from "preact/hooks";
+ import { apiFetch } from "../utils/api-client";
+ import { Button } from "./ui/Button";
+@@ -36,8 +37,9 @@ function formatDate(ts: number): string {
+ function NewTokenReveal({ token, onDismiss }: { token: string; onDismiss: () => void }) {
+ 	return (
+ 		<div class="bg-surface border border-border rounded-md p-4">
+-			<p class="text-danger-text text-[0.8rem] my-1">
+-				⚠ Copy this token now — you won't be able to see it again.
++			<p class="text-danger-text text-[0.8rem] my-1 flex items-center gap-1.5">
++				<ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" /> Copy this token now — you
++				won't be able to see it again.
+ 			</p>
+ 			<code class="block font-mono text-[0.8rem] px-2 py-[0.375rem] bg-bg border border-border rounded break-all">
+ 				{token}
+diff --git a/apps/web/src/islands/GlossaryHelp.tsx b/apps/web/src/islands/GlossaryHelp.tsx
+index f7a6752..9d39d7a 100644
+--- a/apps/web/src/islands/GlossaryHelp.tsx
++++ b/apps/web/src/islands/GlossaryHelp.tsx
+@@ -1,3 +1,4 @@
++import { InformationCircleIcon } from "@heroicons/react/24/outline";
+ import { useCallback, useEffect, useId, useRef, useState } from "preact/hooks";
+ import { GLOSSARY_TERMS, type GlossaryTermId } from "./glossary-definitions";
+ import { Popover } from "./ui/Popover";
+@@ -103,7 +104,7 @@ export function GlossaryHelp({ id }: { id: GlossaryTermId }) {
+ 					else openPopover();
+ 				}}
+ 			>
+-				<span aria-hidden="true">ⓘ</span>
++				<InformationCircleIcon className="h-4 w-4" aria-hidden="true" />
+ 			</button>
+ 			{open && popoverPos && (
+ 				<Popover
 diff --git a/apps/web/src/islands/IssueDetail.test.tsx b/apps/web/src/islands/IssueDetail.test.tsx
 index d5fc0ee..a81082e 100644
 --- a/apps/web/src/islands/IssueDetail.test.tsx
@@ -2328,10 +2681,15 @@ index d5fc0ee..a81082e 100644
 +	});
 +});
 diff --git a/apps/web/src/islands/IssueDetail.tsx b/apps/web/src/islands/IssueDetail.tsx
-index 9944387..49fa821 100644
+index 9944387..94f2a8f 100644
 --- a/apps/web/src/islands/IssueDetail.tsx
 +++ b/apps/web/src/islands/IssueDetail.tsx
-@@ -9,6 +9,7 @@ import {
+@@ -1,3 +1,4 @@
++import { ArrowLeftIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
+ import { useCallback, useEffect, useState } from "preact/hooks";
+ import { formatIssueRef } from "../lib/issue-ref";
+ import { ApiError, apiFetch } from "../utils/api-client";
+@@ -9,6 +10,7 @@ import {
  	BodySection,
  	ChildIssuesSection,
  	CommentsSection,
@@ -2339,7 +2697,7 @@ index 9944387..49fa821 100644
  	ParentBadge,
  	RefChip,
  	RelationsSection,
-@@ -22,6 +23,7 @@ import type {
+@@ -22,6 +24,7 @@ import type {
  	IssueData,
  	IssueLink,
  	Member,
@@ -2347,7 +2705,7 @@ index 9944387..49fa821 100644
  	TaskStatus,
  	TaskType,
  } from "./issue-detail-helpers";
-@@ -133,6 +135,40 @@ function useBackHref() {
+@@ -133,6 +136,40 @@ function useBackHref() {
  	return backHref;
  }
  
@@ -2388,7 +2746,7 @@ index 9944387..49fa821 100644
  function useIssueLinks(readKey: string, workspaceSlug: string | undefined) {
  	const [links, setLinks] = useState<IssueLink[]>([]);
  	const [fetchingLinks, setFetchingLinks] = useState(false);
-@@ -379,6 +415,7 @@ function useIssueMutations(
+@@ -379,6 +416,7 @@ function useIssueMutations(
  	const [updatingStatus, setUpdatingStatus] = useState(false);
  	const [updatingPriority, setUpdatingPriority] = useState(false);
  	const [updatingAssignee, setUpdatingAssignee] = useState(false);
@@ -2396,7 +2754,7 @@ index 9944387..49fa821 100644
  	const [updatingType, setUpdatingType] = useState(false);
  	const [typeChangeError, setTypeChangeError] = useState<string | null>(null);
  
-@@ -466,16 +503,20 @@ function useIssueMutations(
+@@ -466,16 +504,20 @@ function useIssueMutations(
  		}
  	}
  
@@ -2421,7 +2779,7 @@ index 9944387..49fa821 100644
  					}
  				: prev
  		);
-@@ -485,7 +526,7 @@ function useIssueMutations(
+@@ -485,7 +527,7 @@ function useIssueMutations(
  			await apiFetch(`/api/issues/${issueId}`, {
  				workspaceSlug,
  				method: "PATCH",
@@ -2430,7 +2788,7 @@ index 9944387..49fa821 100644
  			});
  		} catch {
  			await fetchIssue();
-@@ -494,15 +535,36 @@ function useIssueMutations(
+@@ -494,15 +536,36 @@ function useIssueMutations(
  		}
  	}
  
@@ -2468,7 +2826,30 @@ index 9944387..49fa821 100644
  		changeType,
  	};
  }
-@@ -548,14 +610,17 @@ function IssueDetailView(
+@@ -511,15 +574,18 @@ function IssueBreadcrumb({ issue, backHref }: { issue: IssueData; backHref: stri
+ 	return (
+ 		<nav class="text-sm text-text-muted mb-5">
+ 			{issue.type_key === "epic" ? (
+-				<a href={backHref ?? "/epics"} class="text-text-muted no-underline">
+-					← Epics
++				<a
++					href={backHref ?? "/epics"}
++					class="text-text-muted no-underline inline-flex items-center gap-1"
++				>
++					<ArrowLeftIcon className="h-4 w-4" aria-hidden="true" /> Epics
+ 				</a>
+ 			) : (
+ 				<a
+ 					href={backHref ?? `/issues${issue.project_key ? `?project=${issue.project_key}` : ""}`}
+-					class="text-text-muted no-underline"
++					class="text-text-muted no-underline inline-flex items-center gap-1"
+ 				>
+-					← Issues
++					<ArrowLeftIcon className="h-4 w-4" aria-hidden="true" /> Issues
+ 				</a>
+ 			)}
+ 		</nav>
+@@ -548,14 +614,17 @@ function IssueDetailView(
  		statuses: TaskStatus[];
  		taskTypes: TaskType[];
  		members: Member[];
@@ -2487,7 +2868,18 @@ index 9944387..49fa821 100644
  		changeType: (typeId: string) => void;
  		fetchIssue: () => Promise<void>;
  	}>
-@@ -585,6 +650,12 @@ function IssueDetailView(
+@@ -572,7 +641,9 @@ function IssueDetailView(
+ 					class="mb-4 px-[0.875rem] py-2 bg-warning-bg border border-warning-border
+ 						rounded-md text-sm text-text-base flex items-center gap-2"
+ 				>
+-					<span>⚠</span>
++					<span className="inline-flex">
++						<ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" />
++					</span>
+ 					<span>
+ 						Blocked by {props.blockedByLinks.length} issue
+ 						{props.blockedByLinks.length > 1 ? "s" : ""}
+@@ -585,6 +656,12 @@ function IssueDetailView(
  				<div class="flex items-center gap-2 mb-3 flex-wrap">
  					<RefChip issueRef={props.issueRef} copyUrl={props.copyUrl} />
  					<ShareButton issueId={issueId} workspaceSlug={workspaceSlug} />
@@ -2500,7 +2892,7 @@ index 9944387..49fa821 100644
  					{issue.type_name && (
  						<span
  							class="inline-flex items-center px-2 py-[0.125rem] rounded bg-surface border
-@@ -618,14 +689,17 @@ function IssueDetailView(
+@@ -618,14 +695,17 @@ function IssueDetailView(
  						statuses={props.statuses}
  						taskTypes={props.taskTypes}
  						members={props.members}
@@ -2519,7 +2911,7 @@ index 9944387..49fa821 100644
  						changeType={props.changeType}
  						fetchIssue={props.fetchIssue}
  					/>
-@@ -710,15 +784,19 @@ export default function IssueDetail({
+@@ -710,15 +790,19 @@ export default function IssueDetail({
  
  	const { parentEpic, childIssues } = useEpicRelations(issue, workspaceSlug);
  
@@ -2540,7 +2932,7 @@ index 9944387..49fa821 100644
  		changeType,
  	} = useIssueMutations({
  		issue,
-@@ -782,14 +860,17 @@ export default function IssueDetail({
+@@ -782,14 +866,17 @@ export default function IssueDetail({
  			statuses={statuses}
  			taskTypes={taskTypes}
  			members={members}
@@ -2676,10 +3068,22 @@ index fd90fb7..b159d43 100644
 +	});
 +});
 diff --git a/apps/web/src/islands/IssueDetailParts.tsx b/apps/web/src/islands/IssueDetailParts.tsx
-index d48f6ce..36205c0 100644
+index d48f6ce..1f7b9c1 100644
 --- a/apps/web/src/islands/IssueDetailParts.tsx
 +++ b/apps/web/src/islands/IssueDetailParts.tsx
-@@ -1,19 +1,20 @@
+@@ -1,19 +1,32 @@
++import {
++	ArrowUpIcon,
++	BookOpenIcon,
++	CheckIcon,
++	CubeIcon,
++	DocumentDuplicateIcon,
++	DocumentIcon,
++	LinkIcon,
++	PencilIcon,
++	PlusIcon,
++	XMarkIcon,
++} from "@heroicons/react/24/outline";
  import { useEffect, useRef, useState } from "preact/hooks";
  import { formatIssueRef, isValidIssueRef, normalizeIssueRef } from "../lib/issue-ref";
  import { parseStoryPoints } from "../lib/story-points";
@@ -2702,7 +3106,7 @@ index d48f6ce..36205c0 100644
  	TaskStatus,
  	TaskType,
  } from "./issue-detail-helpers";
-@@ -27,6 +28,8 @@ import {
+@@ -27,6 +40,8 @@ import {
  } from "./issue-detail-helpers";
  import MarkdownEditor from "./LazyMarkdownEditor";
  import { Button } from "./ui/Button";
@@ -2711,7 +3115,78 @@ index d48f6ce..36205c0 100644
  import Select from "./ui/Select";
  
  const MERMAID_PROSE_STYLES = `
-@@ -216,6 +219,97 @@ export function ShareButton({
+@@ -45,24 +60,6 @@ const MERMAID_PROSE_STYLES = `
+ 	}
+ `;
+ 
+-const PencilIcon = () => (
+-	<svg
+-		width="14"
+-		height="14"
+-		viewBox="0 0 24 24"
+-		fill="none"
+-		stroke="currentColor"
+-		stroke-width="2"
+-		stroke-linecap="round"
+-		stroke-linejoin="round"
+-		aria-hidden="true"
+-		focusable="false"
+-	>
+-		<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+-		<path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+-	</svg>
+-);
+-
+ function SectionDivider({ title }: { title: string }) {
+ 	return (
+ 		<div class="flex items-center gap-3 mb-4">
+@@ -106,34 +103,9 @@ export function RefChip({ issueRef, copyUrl }: { issueRef: string; copyUrl: stri
+ 		>
+ 			{issueRef}
+ 			{copiedRef ? (
+-				<svg
+-					width="12"
+-					height="12"
+-					viewBox="0 0 24 24"
+-					fill="none"
+-					stroke="currentColor"
+-					stroke-width="2.5"
+-					stroke-linecap="round"
+-					stroke-linejoin="round"
+-				>
+-					<title>Copied</title>
+-					<polyline points="20 6 9 17 4 12" />
+-				</svg>
++				<CheckIcon className="h-3 w-3" aria-hidden="true" />
+ 			) : (
+-				<svg
+-					width="12"
+-					height="12"
+-					viewBox="0 0 24 24"
+-					fill="none"
+-					stroke="currentColor"
+-					stroke-width="2"
+-					stroke-linecap="round"
+-					stroke-linejoin="round"
+-				>
+-					<title>Copy</title>
+-					<rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+-					<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+-				</svg>
++				<DocumentDuplicateIcon className="h-3 w-3" aria-hidden="true" />
+ 			)}
+ 		</button>
+ 	);
+@@ -207,7 +179,7 @@ export function ShareButton({
+ 							class="shrink-0"
+ 							title={copiedShare ? "Copied!" : "Copy"}
+ 						>
+-							{copiedShare ? "✓" : "Copy"}
++							{copiedShare ? <CheckIcon className="h-4 w-4" aria-hidden="true" /> : "Copy"}
+ 						</Button>
+ 					</div>
+ 				</div>
+@@ -216,6 +188,97 @@ export function ShareButton({
  	);
  }
  
@@ -2809,7 +3284,200 @@ index d48f6ce..36205c0 100644
  export function ParentBadge({ parentEpic }: { parentEpic: IssueData | null }) {
  	if (!parentEpic) return null;
  	const isEpic = parentEpic.type_key === "epic";
-@@ -2021,14 +2115,17 @@ export function SidebarPanel({
+@@ -231,7 +294,13 @@ export function ParentBadge({ parentEpic }: { parentEpic: IssueData | null }) {
+ 					: "bg-surface text-text-muted border-border"
+ 			}`}
+ 		>
+-			<span>{isEpic ? "⬡" : "↑"}</span>
++			<span className="inline-flex">
++				{isEpic ? (
++					<CubeIcon className="h-3.5 w-3.5" aria-hidden="true" />
++				) : (
++					<ArrowUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
++				)}
++			</span>
+ 			<span>
+ 				{parentEpic.type_name ?? "Parent"}: {ref} {parentEpic.title}
+ 			</span>
+@@ -339,7 +408,7 @@ export function TitleSection({
+ 				class="shrink-0 mt-[0.35rem] text-text-muted opacity-0 group-hover:opacity-100
+ 					focus-visible:opacity-100 transition-opacity rounded p-0.5 hover:text-text-base"
+ 			>
+-				<PencilIcon />
++				<PencilIcon className="h-3.5 w-3.5" aria-hidden="true" />
+ 			</button>
+ 		</div>
+ 	);
+@@ -506,7 +575,7 @@ export function BodySection({
+ 						aria-label="Edit description"
+ 						class="text-text-muted hover:text-text-base transition-colors rounded p-0.5"
+ 					>
+-						<PencilIcon />
++						<PencilIcon className="h-3.5 w-3.5" aria-hidden="true" />
+ 					</button>
+ 				)}
+ 			</div>
+@@ -656,7 +725,7 @@ function LinkItem({ link, onRemove }: { link: IssueLink; onRemove: () => void })
+ 				size="sm"
+ 				class="bg-transparent border-none text-text-muted px-[0.125rem] leading-none"
+ 			>
+-				×
++				<XMarkIcon className="h-4 w-4" aria-hidden="true" />
+ 			</Button>
+ 		</span>
+ 	);
+@@ -844,7 +913,7 @@ export function RelationsSection({
+ 					onClick={() => setLinkFormOpen(true)}
+ 					class="text-sm text-text-muted hover:text-text-base transition-colors flex items-center gap-1"
+ 				>
+-					<span class="text-base leading-none">+</span>
++					<PlusIcon className="h-4 w-4" aria-hidden="true" />
+ 					<span>Add relation</span>
+ 				</button>
+ 			)}
+@@ -852,60 +921,6 @@ export function RelationsSection({
+ 	);
+ }
+ 
+-const FileIcon = () => (
+-	<svg
+-		width="14"
+-		height="14"
+-		viewBox="0 0 24 24"
+-		fill="none"
+-		stroke="currentColor"
+-		stroke-width="2"
+-		stroke-linecap="round"
+-		stroke-linejoin="round"
+-		class="shrink-0"
+-	>
+-		<title>File</title>
+-		<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+-		<path d="M14 2v6h6" />
+-	</svg>
+-);
+-
+-const WikiIcon = () => (
+-	<svg
+-		width="14"
+-		height="14"
+-		viewBox="0 0 24 24"
+-		fill="none"
+-		stroke="currentColor"
+-		stroke-width="2"
+-		stroke-linecap="round"
+-		stroke-linejoin="round"
+-		class="shrink-0"
+-	>
+-		<title>Wiki page</title>
+-		<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+-		<path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+-	</svg>
+-);
+-
+-const LinkIcon = () => (
+-	<svg
+-		width="14"
+-		height="14"
+-		viewBox="0 0 24 24"
+-		fill="none"
+-		stroke="currentColor"
+-		stroke-width="2"
+-		stroke-linecap="round"
+-		stroke-linejoin="round"
+-		class="shrink-0"
+-	>
+-		<title>External link</title>
+-		<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+-		<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+-	</svg>
+-);
+-
+ function resolveAttachmentDisplay(
+ 	attachment: Attachment,
+ 	qs: string
+@@ -918,7 +933,7 @@ function resolveAttachmentDisplay(
+ } {
+ 	if (attachment.kind === "wiki_ref" && attachment.wikiPage) {
+ 		return {
+-			icon: <WikiIcon />,
++			icon: <BookOpenIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+ 			href: attachment.wikiPage.url,
+ 			label: attachment.wikiPage.title,
+ 			meta: null,
+@@ -927,7 +942,7 @@ function resolveAttachmentDisplay(
+ 	}
+ 	if (attachment.kind === "url" && attachment.url) {
+ 		return {
+-			icon: <LinkIcon />,
++			icon: <LinkIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+ 			href: attachment.url,
+ 			label: attachment.filename || attachment.url,
+ 			meta: null,
+@@ -936,7 +951,7 @@ function resolveAttachmentDisplay(
+ 	}
+ 	if (attachment.kind === "file") {
+ 		return {
+-			icon: <FileIcon />,
++			icon: <DocumentIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+ 			href: `/api/files/${attachment.id}${qs}`,
+ 			label: attachment.filename,
+ 			meta: formatBytes(attachment.size),
+@@ -946,7 +961,7 @@ function resolveAttachmentDisplay(
+ 	// A wiki_ref whose target page was deleted, or is no longer visible to this
+ 	// user (project access revoked) — the join comes back empty either way.
+ 	return {
+-		icon: <WikiIcon />,
++		icon: <BookOpenIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />,
+ 		href: null,
+ 		label: "Wiki page unavailable",
+ 		meta: null,
+@@ -987,7 +1002,7 @@ function AttachmentRow({
+ 				size="sm"
+ 				class="bg-transparent border-none text-text-muted px-[0.125rem] leading-none min-h-[44px] min-w-[44px]"
+ 			>
+-				×
++				<XMarkIcon className="h-4 w-4" aria-hidden="true" />
+ 			</Button>
+ 		</div>
+ 	);
+@@ -1477,7 +1492,7 @@ export function AttachmentsSection({
+ 						onClick={() => setMode("file")}
+ 						class="text-sm text-text-muted hover:text-text-base transition-colors flex items-center gap-1 max-sm:min-h-[44px]"
+ 					>
+-						<span class="text-base leading-none">+</span>
++						<PlusIcon className="h-4 w-4" aria-hidden="true" />
+ 						<span>Attach file</span>
+ 					</button>
+ 					<button
+@@ -1485,7 +1500,7 @@ export function AttachmentsSection({
+ 						onClick={() => setMode("wiki")}
+ 						class="text-sm text-text-muted hover:text-text-base transition-colors flex items-center gap-1 max-sm:min-h-[44px]"
+ 					>
+-						<span class="text-base leading-none">+</span>
++						<PlusIcon className="h-4 w-4" aria-hidden="true" />
+ 						<span>Link wiki page</span>
+ 					</button>
+ 					<button
+@@ -1493,7 +1508,7 @@ export function AttachmentsSection({
+ 						onClick={() => setMode("url")}
+ 						class="text-sm text-text-muted hover:text-text-base transition-colors flex items-center gap-1 max-sm:min-h-[44px]"
+ 					>
+-						<span class="text-base leading-none">+</span>
++						<PlusIcon className="h-4 w-4" aria-hidden="true" />
+ 						<span>Add URL</span>
+ 					</button>
+ 				</div>
+@@ -2008,7 +2023,7 @@ function PointsField({
+ 		>
+ 			<span>{storyPointsValue ? `${storyPointsValue} pts` : "—"}</span>
+ 			<span class="text-text-muted">
+-				<PencilIcon />
++				<PencilIcon className="h-3.5 w-3.5" aria-hidden="true" />
+ 			</span>
+ 		</button>
+ 	);
+@@ -2021,14 +2036,17 @@ export function SidebarPanel({
  	statuses,
  	taskTypes,
  	members,
@@ -2828,7 +3496,7 @@ index d48f6ce..36205c0 100644
  	changeType,
  	fetchIssue,
  }: {
-@@ -2038,14 +2135,17 @@ export function SidebarPanel({
+@@ -2038,14 +2056,17 @@ export function SidebarPanel({
  	statuses: TaskStatus[];
  	taskTypes: TaskType[];
  	members: Member[];
@@ -2847,7 +3515,7 @@ index d48f6ce..36205c0 100644
  	changeType: (typeId: string) => void;
  	fetchIssue: () => Promise<void>;
  }) {
-@@ -2092,21 +2192,40 @@ export function SidebarPanel({
+@@ -2092,21 +2113,40 @@ export function SidebarPanel({
  					/>
  				</SidebarField>
  
@@ -2959,8 +3627,180 @@ index ec81cfa..c11ba3a 100644
  		updated_at: now,
  		created_at: now,
  		customFields: [],
+diff --git a/apps/web/src/islands/IssueList.test.tsx b/apps/web/src/islands/IssueList.test.tsx
+index 21f2112..3559c97 100644
+--- a/apps/web/src/islands/IssueList.test.tsx
++++ b/apps/web/src/islands/IssueList.test.tsx
+@@ -1,4 +1,4 @@
+-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
++import { cleanup, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/preact";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import type { Issue, TaskStatus } from "./board-utils";
+ import IssueList from "./IssueList";
+@@ -839,6 +839,24 @@ function lastIssuesUrl(mock: ReturnType<typeof vi.fn>): string {
+ 	return urls[urls.length - 1] ?? "";
+ }
+ 
++/**
++ * Dispatches a genuine "change" event on a native <select>.
++ *
++ * fireEvent.change is renamed to fireEvent.input by @testing-library/preact
++ * once any preact/compat vnode has rendered — Heroicons components render
++ * through compat, so the rename is active in this file — and a Preact-core
++ * <select onChange> only listens for "change", so the renamed event never
++ * reaches the handler. Going through the generic fireEvent with a
++ * createEvent.change event bypasses the rename; the eventWrapper still wraps
++ * it in act(), so the re-render is flushed synchronously.
++ */
++function fireSelectChange(select: HTMLSelectElement, value: string) {
++	const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
++	if (!descriptor?.set) throw new Error("fireSelectChange: no value setter on HTMLSelectElement");
++	descriptor.set.call(select, value);
++	fireEvent(select, createEvent.change(select, { bubbles: true }));
++}
++
+ /** Renders IssueList, opens the filters popover, and sets a "Completed" From-date filter. */
+ async function setupCompletedFromDateFilter() {
+ 	const mock = setupDateFetch();
+@@ -846,9 +864,10 @@ async function setupCompletedFromDateFilter() {
+ 	await waitForLoaded();
+ 	openFiltersPopover();
+ 
+-	fireEvent.change(screen.getByRole("combobox", { name: "Date filter field" }), {
+-		target: { value: "completed" },
+-	});
++	fireSelectChange(
++		screen.getByRole("combobox", { name: "Date filter field" }) as HTMLSelectElement,
++		"completed"
++	);
+ 	fireEvent.input(screen.getByLabelText("From date"), { target: { value: "2026-01-01" } });
+ 
+ 	return mock;
+@@ -868,9 +887,10 @@ describe("date-range filter (server-side, PROJ-212)", () => {
+ 		await waitForLoaded();
+ 		openFiltersPopover();
+ 
+-		fireEvent.change(screen.getByRole("combobox", { name: "Date filter field" }), {
+-			target: { value: "updated" },
+-		});
++		fireSelectChange(
++			screen.getByRole("combobox", { name: "Date filter field" }) as HTMLSelectElement,
++			"updated"
++		);
+ 		fireEvent.input(screen.getByLabelText("To date"), { target: { value: "2026-03-01" } });
+ 
+ 		await waitFor(() => expect(lastIssuesUrl(mock)).toMatch(/updatedBefore=\d+/));
+@@ -882,9 +902,10 @@ describe("date-range filter (server-side, PROJ-212)", () => {
+ 		const mock = await setupCompletedFromDateFilter();
+ 		await waitFor(() => expect(lastIssuesUrl(mock)).toContain("completedAfter="));
+ 
+-		fireEvent.change(screen.getByRole("combobox", { name: "Date filter field" }), {
+-			target: { value: "" },
+-		});
++		fireSelectChange(
++			screen.getByRole("combobox", { name: "Date filter field" }) as HTMLSelectElement,
++			""
++		);
+ 
+ 		await waitFor(() => {
+ 			const url = lastIssuesUrl(mock);
+@@ -899,9 +920,10 @@ describe("date-range filter (server-side, PROJ-212)", () => {
+ 		await waitForLoaded();
+ 		openFiltersPopover();
+ 
+-		fireEvent.change(screen.getByRole("combobox", { name: "Date filter field" }), {
+-			target: { value: "completed" },
+-		});
++		fireSelectChange(
++			screen.getByRole("combobox", { name: "Date filter field" }) as HTMLSelectElement,
++			"completed"
++		);
+ 		fireEvent.input(screen.getByLabelText("From date"), { target: { value: "2026-01-01" } });
+ 
+ 		await waitFor(() => {
+diff --git a/apps/web/src/islands/MarkdownEditor.tsx b/apps/web/src/islands/MarkdownEditor.tsx
+index 6cdf7fb..d7a26f8 100644
+--- a/apps/web/src/islands/MarkdownEditor.tsx
++++ b/apps/web/src/islands/MarkdownEditor.tsx
+@@ -2,6 +2,7 @@ import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+ import { markdown } from "@codemirror/lang-markdown";
+ import { EditorSelection, EditorState } from "@codemirror/state";
+ import { EditorView, keymap, type ViewUpdate } from "@codemirror/view";
++import { ListBulletIcon } from "@heroicons/react/24/outline";
+ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+ import { fetchLinkPreview, hydrateLinkCards } from "../utils/link-cards";
+ import {
+@@ -238,7 +239,7 @@ function EditorToolbar({
+ 				onClick={direct(onBulletList)}
+ 				title="Bullet list"
+ 			>
+-				• List
++				<ListBulletIcon className="h-4 w-4" aria-hidden="true" /> List
+ 			</button>
+ 			<button
+ 				type="button"
+diff --git a/apps/web/src/islands/MetricHelp.tsx b/apps/web/src/islands/MetricHelp.tsx
+index fbe10af..0bea7be 100644
+--- a/apps/web/src/islands/MetricHelp.tsx
++++ b/apps/web/src/islands/MetricHelp.tsx
+@@ -1,3 +1,4 @@
++import { InformationCircleIcon } from "@heroicons/react/24/outline";
+ import { useCallback, useEffect, useId, useRef, useState } from "preact/hooks";
+ import { METRIC_DEFINITIONS, type MetricId } from "./metric-definitions";
+ import { Popover } from "./ui/Popover";
+@@ -107,7 +108,7 @@ export function MetricHelp({ id }: { id: MetricId }) {
+ 				aria-describedby={open ? popoverId : undefined}
+ 				onClick={() => (open ? setOpen(false) : openPopover())}
+ 			>
+-				<span aria-hidden="true">ⓘ</span>
++				<InformationCircleIcon className="h-4 w-4" aria-hidden="true" />
+ 			</button>
+ 			{open && popoverPos && (
+ 				<Popover
+diff --git a/apps/web/src/islands/MetricsDashboard.tsx b/apps/web/src/islands/MetricsDashboard.tsx
+index 7d04b32..035bcc0 100644
+--- a/apps/web/src/islands/MetricsDashboard.tsx
++++ b/apps/web/src/islands/MetricsDashboard.tsx
+@@ -1,3 +1,4 @@
++import { ChevronRightIcon } from "@heroicons/react/24/outline";
+ import type { ComponentChildren } from "preact";
+ import { useEffect, useMemo, useState } from "preact/hooks";
+ import type uPlot from "uplot";
+@@ -707,9 +708,9 @@ function SectionBand({
+ 						<span class="flex items-center gap-2">
+ 							<span
+ 								aria-hidden="true"
+-								class="inline-block text-text-muted text-sm transition-transform group-open:rotate-90"
++								class="inline-flex text-text-muted transition-transform group-open:rotate-90"
+ 							>
+-								▸
++								<ChevronRightIcon className="h-4 w-4" aria-hidden="true" />
+ 							</span>
+ 							<h2 class="m-0 inline text-lg font-bold text-text-base">{title}</h2>
+ 						</span>
+diff --git a/apps/web/src/islands/NewSourceModal.tsx b/apps/web/src/islands/NewSourceModal.tsx
+index 49ef46d..bfd6f54 100644
+--- a/apps/web/src/islands/NewSourceModal.tsx
++++ b/apps/web/src/islands/NewSourceModal.tsx
+@@ -1,3 +1,4 @@
++import { ExclamationTriangleIcon } from "@heroicons/react/24/outline";
+ import { useState } from "preact/hooks";
+ import { apiFetch } from "../utils/api-client";
+ import { Button } from "./ui/Button";
+@@ -152,8 +153,9 @@ export default function NewSourceModal({ projectId, workspaceSlug, onClose, onCr
+ 
+ 			{newToken ? (
+ 				<div class="bg-surface border border-border rounded-md p-4">
+-					<p class="text-danger-text text-[0.8rem] my-1">
+-						⚠ Copy this token now — you won't be able to see it again.
++					<p class="text-danger-text text-[0.8rem] my-1 flex items-center gap-1.5">
++						<ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" /> Copy this token now —
++						you won't be able to see it again.
+ 					</p>
+ 					<code class="block font-mono text-[0.8rem] px-2 py-[0.375rem] bg-bg border border-border rounded break-all">
+ 						{newToken}
 diff --git a/apps/web/src/islands/ProjectLanding.test.tsx b/apps/web/src/islands/ProjectLanding.test.tsx
-index e736ec2..4e9e6f8 100644
+index e736ec2..c8ddb83 100644
 --- a/apps/web/src/islands/ProjectLanding.test.tsx
 +++ b/apps/web/src/islands/ProjectLanding.test.tsx
 @@ -15,6 +15,7 @@ const PROJECT = {
@@ -2971,7 +3811,7 @@ index e736ec2..4e9e6f8 100644
  	archivedAt: null,
  	workspaceId: "w1",
  	createdAt: 0,
-@@ -242,4 +243,109 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
+@@ -242,4 +243,116 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
  		expect(await screen.findByRole("button", { name: "Archive" })).toBeTruthy();
  		expect(screen.getByLabelText("Edit project description")).toBeTruthy();
  	});
@@ -3007,6 +3847,13 @@ index e736ec2..4e9e6f8 100644
 +			).toBe("false");
 +		}
 +		expect(screen.queryByText("✓")).toBeNull();
++		// And no colour swatch renders a check icon either (the check is a
++		// Heroicons CheckIcon now, not the "✓" text glyph).
++		for (const name of ["Red", "Orange", "Amber", "Green", "Teal", "Blue", "Purple", "Pink"]) {
++			expect(
++				screen.getByRole("button", { name: `Set colour ${name}` }).querySelector("svg")
++			).toBeNull();
++		}
 +	});
 +
 +	it("sets the project colour from the picker in the settings modal and tints the key badge", async () => {
@@ -3082,10 +3929,15 @@ index e736ec2..4e9e6f8 100644
 +	});
  });
 diff --git a/apps/web/src/islands/ProjectLanding.tsx b/apps/web/src/islands/ProjectLanding.tsx
-index 74d03b6..a82f336 100644
+index 74d03b6..e42bd05 100644
 --- a/apps/web/src/islands/ProjectLanding.tsx
 +++ b/apps/web/src/islands/ProjectLanding.tsx
-@@ -5,13 +5,16 @@ import {
+@@ -1,3 +1,4 @@
++import { CheckIcon } from "@heroicons/react/24/outline";
+ import type { RefObject } from "preact";
+ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+ import {
+@@ -5,13 +6,16 @@ import {
  	ensureProjectResolved,
  	type ProjectSummary,
  	projectReady,
@@ -3102,7 +3954,7 @@ index 74d03b6..a82f336 100644
  
  interface Project {
  	id: string;
-@@ -19,6 +22,8 @@ interface Project {
+@@ -19,6 +23,8 @@ interface Project {
  	key: string;
  	slug: string | null;
  	description: string | null;
@@ -3111,7 +3963,7 @@ index 74d03b6..a82f336 100644
  	archivedAt: number | null;
  	workspaceId: string;
  	createdAt: number;
-@@ -162,6 +167,168 @@ function useDescriptionEditing(
+@@ -162,6 +168,168 @@ function useDescriptionEditing(
  	};
  }
  
@@ -3188,7 +4040,7 @@ index 74d03b6..a82f336 100644
 +								textShadow: "0 1px 2px rgba(0,0,0,0.55)",
 +							}}
 +						>
-+							{selected ? "✓" : ""}
++							{selected ? <CheckIcon className="h-3 w-3" aria-hidden="true" /> : null}
 +						</button>
 +					);
 +				})}
@@ -3280,7 +4132,7 @@ index 74d03b6..a82f336 100644
  function DescriptionEditor({
  	project,
  	editingDesc,
-@@ -407,6 +574,26 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -407,6 +575,26 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  		setProject((prev) => (prev ? { ...prev, description } : prev))
  	);
  
@@ -3307,7 +4159,7 @@ index 74d03b6..a82f336 100644
  	const [archiving, setArchiving] = useState(false);
  	const toggleArchived = useCallback(async () => {
  		if (!project || archiving) return;
-@@ -477,18 +664,30 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -477,18 +665,30 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  
  				<div class="flex items-center gap-3 mb-2">
  					<h1 class="m-0 text-2xl font-bold text-text-base">{project.name}</h1>
@@ -3348,7 +4200,7 @@ index 74d03b6..a82f336 100644
  					)}
  				</div>
  
-@@ -512,6 +711,16 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -512,6 +712,16 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  			<ProjectFlowCharts workspaceSlug={workspaceSlug} projectId={project.id} />
  			<RecentIssuesSection issues={recentIssues} />
  			<RecentWikiSection pages={recentWiki} />
@@ -3366,7 +4218,7 @@ index 74d03b6..a82f336 100644
  	);
  }
 diff --git a/apps/web/src/islands/ProjectList.test.tsx b/apps/web/src/islands/ProjectList.test.tsx
-index 092a479..c4e0e9c 100644
+index 092a479..26a5529 100644
 --- a/apps/web/src/islands/ProjectList.test.tsx
 +++ b/apps/web/src/islands/ProjectList.test.tsx
 @@ -35,6 +35,7 @@ const PROJECT = {
@@ -3398,11 +4250,37 @@ index 092a479..c4e0e9c 100644
  	it("splits the count into open and backlog when the project has backlog issues (PROJ-849)", async () => {
  		mockFetchOk([{ ...PROJECT, open_issue_count: 10, backlog_issue_count: 4 }]);
  		render(<ProjectList />);
+@@ -110,21 +125,21 @@ describe("ProjectList — archived projects (PROJ-649)", () => {
+ });
+ 
+ // PROJ-568: the public read-only demo viewer (PROJ-373) must not be offered a
+-// "+ New project" action that always fails the POST — see apps/api/src/middleware/auth.ts.
++// "New project" action that always fails the POST — see apps/api/src/middleware/auth.ts.
+ describe("ProjectList — public read-only demo viewer (PROJ-568)", () => {
+ 	it("hides the create-project button for the public viewer", async () => {
+ 		mockFetchByUrl({ projects: [], meEmail: "public-viewer@projektor.local" });
+ 		render(<ProjectList />);
+ 		await screen.findByText(/No projects yet/i);
+ 		expect(await screen.findByText(/Read-only demo/i)).toBeTruthy();
+-		expect(screen.queryByText("+ New project")).toBeNull();
++		expect(screen.queryByText("New project")).toBeNull();
+ 	});
+ 
+ 	it("shows the create-project button for a real user", async () => {
+ 		mockFetchByUrl({ projects: [], meEmail: "real-user@example.com" });
+ 		render(<ProjectList />);
+ 		await screen.findByText(/No projects yet/i);
+-		expect(await screen.findByText("+ New project")).toBeTruthy();
++		expect(await screen.findByText("New project")).toBeTruthy();
+ 		expect(screen.queryByText(/Read-only demo/i)).toBeNull();
+ 	});
+ });
 diff --git a/apps/web/src/islands/ProjectList.tsx b/apps/web/src/islands/ProjectList.tsx
-index 03b32c5..1daf51c 100644
+index 03b32c5..e0ded42 100644
 --- a/apps/web/src/islands/ProjectList.tsx
 +++ b/apps/web/src/islands/ProjectList.tsx
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
++import { PlusIcon } from "@heroicons/react/24/outline";
  import { useEffect, useRef, useState } from "preact/hooks";
  import { useAccessGate } from "../utils/access-gate";
  import { apiFetch } from "../utils/api-client";
@@ -3410,7 +4288,7 @@ index 03b32c5..1daf51c 100644
  import { usePublicViewer } from "../utils/public-viewer";
  import AccessPending from "./AccessPending";
  import { Button } from "./ui/Button";
-@@ -16,6 +17,8 @@ interface Project {
+@@ -16,6 +18,8 @@ interface Project {
  	key: string;
  	slug: string | null;
  	description: string | null;
@@ -3419,7 +4297,7 @@ index 03b32c5..1daf51c 100644
  	workspace_id: string;
  	workspace_name: string;
  	workspace_slug: string;
-@@ -183,14 +186,17 @@ function useProjectCreateForm(workspaceSlug: string | undefined, onCreated: (p:
+@@ -183,14 +187,17 @@ function useProjectCreateForm(workspaceSlug: string | undefined, onCreated: (p:
  		setSubmitting(true);
  
  		try {
@@ -3445,7 +4323,7 @@ index 03b32c5..1daf51c 100644
  
  			onCreated({
  				id: created.id,
-@@ -198,6 +204,7 @@ function useProjectCreateForm(workspaceSlug: string | undefined, onCreated: (p:
+@@ -198,6 +205,7 @@ function useProjectCreateForm(workspaceSlug: string | undefined, onCreated: (p:
  				key: created.key,
  				slug: created.slug,
  				description: description ?? null,
@@ -3453,7 +4331,7 @@ index 03b32c5..1daf51c 100644
  				archived_at: null,
  				workspace_id: "",
  				workspace_name: "",
-@@ -258,7 +265,9 @@ function ProjectCard({ project }: { project: Project }) {
+@@ -258,7 +266,9 @@ function ProjectCard({ project }: { project: Project }) {
  		>
  			<div class="flex items-center gap-2">
  				<span class="font-bold text-text-base text-base">{project.name}</span>
@@ -3464,6 +4342,15 @@ index 03b32c5..1daf51c 100644
  				{archived && <span class={KEY_BADGE_CLASS}>Archived</span>}
  			</div>
  			<span class="text-xs text-text-muted">{countLabel}</span>
+@@ -328,7 +338,7 @@ export default function ProjectList({ workspaceSlug }: { workspaceSlug?: string
+ 				) : (
+ 					!createForm.formOpen && (
+ 						<Button type="button" variant="primary" size="sm" onClick={createForm.open}>
+-							+ New project
++							<PlusIcon className="h-4 w-4" aria-hidden="true" /> New project
+ 						</Button>
+ 					)
+ 				)}
 diff --git a/apps/web/src/islands/ProjectNav.test.tsx b/apps/web/src/islands/ProjectNav.test.tsx
 index 7cdd13d..ad57bb5 100644
 --- a/apps/web/src/islands/ProjectNav.test.tsx
@@ -3563,10 +4450,15 @@ index 7cdd13d..ad57bb5 100644
  		fireEvent.click(wikiItem);
  		expect(screen.queryByRole("menu")).toBeNull();
 diff --git a/apps/web/src/islands/ProjectNav.tsx b/apps/web/src/islands/ProjectNav.tsx
-index 734d95b..231451b 100644
+index 734d95b..f85a0cf 100644
 --- a/apps/web/src/islands/ProjectNav.tsx
 +++ b/apps/web/src/islands/ProjectNav.tsx
-@@ -5,6 +5,7 @@ import {
+@@ -1,3 +1,4 @@
++import { ChevronDownIcon } from "@heroicons/react/24/outline";
+ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+ import {
+ 	currentProject,
+@@ -5,6 +6,7 @@ import {
  	type ProjectSummary,
  	projectError,
  } from "../lib/project-context";
@@ -3574,7 +4466,7 @@ index 734d95b..231451b 100644
  
  interface Props {
  	workspaceSlug?: string;
-@@ -190,10 +191,17 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -190,10 +192,17 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  		? `/projects/view/${encodeURIComponent(project.slug)}`
  		: "/projects/view";
  
@@ -3596,7 +4488,7 @@ index 734d95b..231451b 100644
  
  	const visibleTabs = tabs.slice(0, visibleCount);
  	const overflowTabs = tabs.slice(visibleCount);
-@@ -208,7 +216,9 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -208,7 +217,9 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  						{project.name}
  					</h2>
  				</a>
@@ -3607,6 +4499,15 @@ index 734d95b..231451b 100644
  			</div>
  			<nav
  				ref={containerRef}
+@@ -247,7 +258,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 							aria-current={activeInOverflow ? "true" : undefined}
+ 							onClick={() => setMoreOpen((open) => !open)}
+ 						>
+-							More <span aria-hidden="true">▾</span>
++							More <ChevronDownIcon className="h-4 w-4" aria-hidden="true" />
+ 						</button>
+ 						{moreOpen && (
+ 							<div
 diff --git a/apps/web/src/islands/ResourceLimits.test.tsx b/apps/web/src/islands/ResourceLimits.test.tsx
 new file mode 100644
 index 0000000..138372a
@@ -3954,6 +4855,299 @@ index 0000000..7b15e25
 +		</div>
 +	);
 +}
+diff --git a/apps/web/src/islands/ShareView.tsx b/apps/web/src/islands/ShareView.tsx
+index d1b3d69..0bc7d8d 100644
+--- a/apps/web/src/islands/ShareView.tsx
++++ b/apps/web/src/islands/ShareView.tsx
+@@ -1,3 +1,9 @@
++import {
++	ArrowLeftIcon,
++	ArrowRightIcon,
++	ExclamationTriangleIcon,
++	LinkIcon,
++} from "@heroicons/react/24/outline";
+ import { useEffect, useRef, useState } from "preact/hooks";
+ import { apiFetch } from "../utils/api-client";
+ import { applyShareBrand, type WorkspaceBrandDto } from "../utils/brand";
+@@ -46,15 +52,21 @@ function ErrorState({ error }: { error: string }) {
+ 	const isExpired = error === "not_found";
+ 	return (
+ 		<div class="p-8 text-center">
+-			<p class="text-5xl mb-4">{isExpired ? "🔗" : "⚠"}</p>
++			<p class="text-5xl mb-4">
++				{isExpired ? (
++					<LinkIcon className="mx-auto block h-12 w-12" aria-hidden="true" />
++				) : (
++					<ExclamationTriangleIcon className="mx-auto block h-12 w-12" aria-hidden="true" />
++				)}
++			</p>
+ 			<h2 class="mb-2">{isExpired ? "Link not found or expired" : "Something went wrong"}</h2>
+ 			<p class="text-text-muted">
+ 				{isExpired
+ 					? "This share link may have expired (links are valid for 3 days) or the URL is incorrect."
+ 					: "Unable to load the shared issue. Please try again later."}
+ 			</p>
+-			<a href="/" class="text-accent no-underline mt-6 inline-block">
+-				← Go to Projektor
++			<a href="/" class="text-accent no-underline mt-6 inline-flex items-center gap-1">
++				<ArrowLeftIcon className="h-4 w-4" aria-hidden="true" /> Go to Projektor
+ 			</a>
+ 		</div>
+ 	);
+@@ -160,8 +172,8 @@ export default function ShareView() {
+ 			{/* Banner */}
+ 			<div class="bg-surface border border-border rounded-md py-[0.625rem] px-4 mb-6 flex items-center justify-between flex-wrap gap-2 text-[0.8125rem] text-text-muted">
+ 				<span>Shared view · Expires {formatDate(issue.expires_at)}</span>
+-				<a href="/" class="text-accent no-underline font-medium">
+-					Sign in to collaborate →
++				<a href="/" class="text-accent no-underline font-medium inline-flex items-center gap-1">
++					Sign in to collaborate <ArrowRightIcon className="h-4 w-4" aria-hidden="true" />
+ 				</a>
+ 			</div>
+ 
+diff --git a/apps/web/src/islands/SprintManager.tsx b/apps/web/src/islands/SprintManager.tsx
+index cc1bd86..1fb895d 100644
+--- a/apps/web/src/islands/SprintManager.tsx
++++ b/apps/web/src/islands/SprintManager.tsx
+@@ -1,3 +1,4 @@
++import { ArrowRightIcon, PlusIcon } from "@heroicons/react/24/outline";
+ import { useCallback, useEffect, useState } from "preact/hooks";
+ import {
+ 	currentProject,
+@@ -519,7 +520,7 @@ function SprintManagerContent({
+ 				<p class="m-0 text-sm text-text-muted">{sprintCountLabel(sprints.length)}</p>
+ 				{!createForm.showCreate && (
+ 					<Button variant="primary" size="sm" onClick={createForm.open}>
+-						+ New sprint
++						<PlusIcon className="h-4 w-4" aria-hidden="true" /> New sprint
+ 					</Button>
+ 				)}
+ 			</div>
+@@ -884,7 +885,7 @@ function SprintRow({
+ 					variant="outline"
+ 					size="sm"
+ 				>
+-					View issues →
++					View issues <ArrowRightIcon className="h-4 w-4" aria-hidden="true" />
+ 				</Button>
+ 
+ 				{sprint.status === "active" && (
+diff --git a/apps/web/src/islands/TokenManager.tsx b/apps/web/src/islands/TokenManager.tsx
+index 930ab1f..80ee8d4 100644
+--- a/apps/web/src/islands/TokenManager.tsx
++++ b/apps/web/src/islands/TokenManager.tsx
+@@ -1,3 +1,4 @@
++import { ExclamationTriangleIcon, PlusIcon } from "@heroicons/react/24/outline";
+ import { buildMcpAddCommandMultiline } from "@projektor/types";
+ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+ import { apiFetch } from "../utils/api-client";
+@@ -251,8 +252,9 @@ function NewTokenPanel({
+ 			<p class="m-0 mb-2 font-semibold text-[0.9rem] text-text-base">
+ 				Token created: <span class="font-mono text-[0.8rem] text-text-muted">{newToken.name}</span>
+ 			</p>
+-			<p class="text-danger-text text-[0.8rem] my-1">
+-				⚠ Copy this token now — you won't be able to see it again.
++			<p class="text-danger-text text-[0.8rem] my-1 flex items-center gap-1.5">
++				<ExclamationTriangleIcon className="h-4 w-4" aria-hidden="true" /> Copy this token now — you
++				won't be able to see it again.
+ 			</p>
+ 			<div class="flex items-center gap-2 my-2">
+ 				<code class={TOKEN_CODE_CLASS}>{newToken.token}</code>
+@@ -701,7 +703,7 @@ function TokenManagerContent({
+ 				</p>
+ 				{!showCreate && (
+ 					<Button variant="primary" size="sm" onClick={openCreate}>
+-						+ New token
++						<PlusIcon className="h-4 w-4" aria-hidden="true" /> New token
+ 					</Button>
+ 				)}
+ 			</div>
+diff --git a/apps/web/src/islands/WikiPage.test.tsx b/apps/web/src/islands/WikiPage.test.tsx
+index dc00a2b..90b7bf0 100644
+--- a/apps/web/src/islands/WikiPage.test.tsx
++++ b/apps/web/src/islands/WikiPage.test.tsx
+@@ -192,7 +192,7 @@ describe("WikiPage — public read-only demo viewer (PROJ-580)", () => {
+ 		});
+ 		expect(screen.queryByRole("button", { name: "More page actions" })).toBeNull();
+ 
+-		expect(screen.queryByRole("button", { name: "+ New page" })).toBeNull();
++		expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+ 		expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+ 		expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+ 		expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+@@ -207,7 +207,7 @@ describe("WikiPage — public read-only demo viewer (PROJ-580)", () => {
+ 			vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/api/wiki/templates"));
+ 		expect(templateCalls()).toHaveLength(0);
+ 
+-		fireEvent.click(await screen.findByRole("button", { name: "+ New page" }));
++		fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+ 		await waitFor(() => expect(templateCalls()).toHaveLength(1));
+ 	});
+ 
+@@ -216,11 +216,11 @@ describe("WikiPage — public read-only demo viewer (PROJ-580)", () => {
+ 		render(<WikiPage slug="my-page" />);
+ 		await screen.findByText("My Page");
+ 
+-		expect(await screen.findByRole("button", { name: "+ New page" })).toBeTruthy();
++		expect(await screen.findByRole("button", { name: "New page" })).toBeTruthy();
+ 		expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+ 		expect(screen.getByRole("button", { name: /Attach file/i })).toBeTruthy();
+ 		fireEvent.click(screen.getByRole("button", { name: "More page actions" }));
+-		expect(await screen.findByRole("menuitem", { name: "+ Child page" })).toBeTruthy();
++		expect(await screen.findByRole("menuitem", { name: "Child page" })).toBeTruthy();
+ 		expect(screen.getByRole("menuitem", { name: "Move" })).toBeTruthy();
+ 		expect(screen.getByRole("menuitem", { name: "Delete" })).toBeTruthy();
+ 	});
+@@ -576,7 +576,7 @@ describe("server-side draft autosave (PROJ-495)", () => {
+ 		fireEvent.input(titleInput, { target: { value: "Typed just before navigating away" } });
+ 
+ 		// Navigate away (e.g. clicking a sidebar link) before the 1s debounce fires.
+-		fireEvent.click(screen.getByRole("button", { name: "+ New page" }));
++		fireEvent.click(screen.getByRole("button", { name: "New page" }));
+ 		await vi.advanceTimersByTimeAsync(0);
+ 
+ 		const fetchMock = vi.mocked(fetch);
+@@ -1380,7 +1380,7 @@ describe("WikiPage — create page template picker (PROJ-491)", () => {
+ 	it("shows a template picker populated from list_wiki_templates", async () => {
+ 		vi.stubGlobal("fetch", mockFetchWithTemplates());
+ 		render(<WikiPage />);
+-		fireEvent.click(await screen.findByRole("button", { name: "+ New page" }));
++		fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+ 
+ 		fireEvent.click(await screen.findByRole("combobox", { name: /Seed content from template/i }));
+ 		expect(await screen.findByRole("option", { name: "Runbook Template" })).toBeTruthy();
+@@ -1390,7 +1390,7 @@ describe("WikiPage — create page template picker (PROJ-491)", () => {
+ 		const postSpy = vi.fn();
+ 		vi.stubGlobal("fetch", mockFetchWithTemplates(postSpy));
+ 		render(<WikiPage />);
+-		fireEvent.click(await screen.findByRole("button", { name: "+ New page" }));
++		fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+ 
+ 		fireEvent.click(await screen.findByRole("combobox", { name: /Seed content from template/i }));
+ 		fireEvent.click(await screen.findByRole("option", { name: "Runbook Template" }));
+@@ -1422,7 +1422,7 @@ describe("WikiPage — create page template picker (PROJ-491)", () => {
+ 			})
+ 		);
+ 		render(<WikiPage />);
+-		fireEvent.click(await screen.findByRole("button", { name: "+ New page" }));
++		fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+ 
+ 		await screen.findByRole("textbox", { name: /title/i });
+ 		expect(screen.queryByRole("combobox", { name: /Seed content from template/i })).toBeNull();
+@@ -1790,14 +1790,14 @@ describe("WikiPage — mobile drawer + action overflow (PROJ-664)", () => {
+ 			expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+ 			expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+ 			expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+-			expect(screen.queryByRole("button", { name: "+ Child page" })).toBeNull();
++			expect(screen.queryByRole("button", { name: "Child page" })).toBeNull();
+ 
+ 			const overflowTrigger = screen.getByRole("button", { name: "More page actions" });
+ 			fireEvent.click(overflowTrigger);
+ 
+ 			expect(await screen.findByRole("menuitem", { name: "Move" })).toBeTruthy();
+ 			expect(screen.getByRole("menuitem", { name: "Delete" })).toBeTruthy();
+-			expect(screen.getByRole("menuitem", { name: "+ Child page" })).toBeTruthy();
++			expect(screen.getByRole("menuitem", { name: "Child page" })).toBeTruthy();
+ 		} finally {
+ 			restore();
+ 		}
+@@ -1811,7 +1811,7 @@ describe("WikiPage — mobile drawer + action overflow (PROJ-664)", () => {
+ 		expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+ 		expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+ 		expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+-		expect(screen.queryByRole("button", { name: "+ Child page" })).toBeNull();
++		expect(screen.queryByRole("button", { name: "Child page" })).toBeNull();
+ 		fireEvent.click(screen.getByRole("button", { name: "More page actions" }));
+ 		expect(await screen.findByRole("menuitem", { name: "Delete" })).toBeTruthy();
+ 	});
+@@ -2808,7 +2808,7 @@ describe("WikiPage — PROJ-806 a11y: closed drawer, menu, tree, breadcrumb", ()
+ 			await screen.findByText("My Page");
+ 
+ 			fireEvent.click(screen.getByRole("button", { name: "More page actions" }));
+-			const childItem = await screen.findByRole("menuitem", { name: "+ Child page" });
++			const childItem = await screen.findByRole("menuitem", { name: "Child page" });
+ 			const moveItem = screen.getByRole("menuitem", { name: "Move" });
+ 			const deleteItem = screen.getByRole("menuitem", { name: "Delete" });
+ 
+diff --git a/apps/web/src/islands/WikiPage.tsx b/apps/web/src/islands/WikiPage.tsx
+index b7772a8..a28b4f2 100644
+--- a/apps/web/src/islands/WikiPage.tsx
++++ b/apps/web/src/islands/WikiPage.tsx
+@@ -1,3 +1,4 @@
++import { Bars3Icon, ChevronRightIcon, PlusIcon, XMarkIcon } from "@heroicons/react/24/outline";
+ import { Fragment, type RefObject } from "preact";
+ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "preact/hooks";
+ import { currentProject, ensureProjectResolved, projectReady } from "../lib/project-context";
+@@ -773,8 +774,8 @@ function WikiFilterBar({
+ 	return (
+ 		<details class="wiki-filters mb-3 group" open={activeCount > 0}>
+ 			<summary class="cursor-pointer select-none text-[0.8rem] text-text-muted py-1 list-none flex items-center gap-1.5">
+-				<span aria-hidden="true" class="inline-block transition-transform group-open:rotate-90">
+-					▸
++				<span aria-hidden="true" class="inline-flex transition-transform group-open:rotate-90">
++					<ChevronRightIcon className="h-4 w-4" aria-hidden="true" />
+ 				</span>
+ 				Filters
+ 				{activeCount > 0 && (
+@@ -890,7 +891,7 @@ function WikiSidebar({
+ 			<ScopeControl workspaceSlug={workspaceSlug} projectId={projectId} />
+ 			{!isPublicViewer && (
+ 				<Button variant="primary" onClick={onCreate} class="w-full mb-4 max-sm:min-h-[44px]">
+-					+ New page
++					<PlusIcon className="h-4 w-4" aria-hidden="true" /> New page
+ 				</Button>
+ 			)}
+ 			<input
+@@ -1295,7 +1296,7 @@ function PageActionOverflowMenu({
+ 						class="page-action-menu-item"
+ 						onClick={() => runAndClose(() => onStartCreateChild(pageId))}
+ 					>
+-						+ Child page
++						<PlusIcon className="h-4 w-4" aria-hidden="true" /> Child page
+ 					</button>
+ 					<button
+ 						type="button"
+@@ -1652,7 +1653,7 @@ function AttachmentEntry({
+ 					aria-label={`Delete ${attachment.filename}`}
+ 					class="bg-transparent border-none text-text-muted px-[0.125rem] leading-none"
+ 				>
+-					×
++					<XMarkIcon className="h-4 w-4" aria-hidden="true" />
+ 				</Button>
+ 			)}
+ 		</div>
+@@ -3898,21 +3899,7 @@ function WikiPageShell(
+ 					aria-controls="wiki-page-tree"
+ 					onClick={() => drawer.setOpen((o) => !o)}
+ 				>
+-					<svg
+-						width="16"
+-						height="16"
+-						viewBox="0 0 24 24"
+-						fill="none"
+-						stroke="currentColor"
+-						stroke-width="2"
+-						stroke-linecap="round"
+-						stroke-linejoin="round"
+-						aria-hidden="true"
+-					>
+-						<line x1="3" y1="6" x2="21" y2="6" />
+-						<line x1="3" y1="12" x2="21" y2="12" />
+-						<line x1="3" y1="18" x2="21" y2="18" />
+-					</svg>
++					<Bars3Icon className="h-4 w-4" aria-hidden="true" />
+ 					Pages
+ 				</button>
+ 			)}
+@@ -4409,7 +4396,7 @@ function UndoToastBar({ toast, onDismiss }: { toast: UndoToast; onDismiss: () =>
+ 				class="bg-transparent border-none cursor-pointer text-text-muted"
+ 				onClick={onDismiss}
+ 			>
+-				×
++				<XMarkIcon className="h-4 w-4" aria-hidden="true" />
+ 			</button>
+ 		</div>
+ 	);
 diff --git a/apps/web/src/islands/board-utils.test.ts b/apps/web/src/islands/board-utils.test.ts
 index 1e1d4f7..2a3f130 100644
 --- a/apps/web/src/islands/board-utils.test.ts
@@ -4882,6 +6076,45 @@ index 790e7d7..331796b 100644
  		</div>
  	);
  }
+diff --git a/apps/web/src/islands/issue-list/FiltersPopover.tsx b/apps/web/src/islands/issue-list/FiltersPopover.tsx
+index e3a3a02..1458789 100644
+--- a/apps/web/src/islands/issue-list/FiltersPopover.tsx
++++ b/apps/web/src/islands/issue-list/FiltersPopover.tsx
+@@ -1,3 +1,4 @@
++import { XMarkIcon } from "@heroicons/react/24/outline";
+ import type { Dispatch, StateUpdater } from "preact/hooks";
+ import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+ import { categoryColor, type TaskStatus } from "../board-utils";
+@@ -280,9 +281,9 @@ function FiltersPopoverContent(
+ 							props.setFilterDateFrom("");
+ 							props.setFilterDateTo("");
+ 						}}
+-						class="bg-transparent border-none text-text-muted cursor-pointer text-[0.8rem] p-0"
++						class="bg-transparent border-none text-text-muted cursor-pointer text-[0.8rem] p-0 inline-flex items-center gap-1"
+ 					>
+-						✕ Clear all
++						<XMarkIcon className="h-4 w-4" aria-hidden="true" /> Clear all
+ 					</button>
+ 				</div>
+ 			)}
+diff --git a/apps/web/src/islands/issue-list/HeaderRow.tsx b/apps/web/src/islands/issue-list/HeaderRow.tsx
+index e23f54a..98af9d6 100644
+--- a/apps/web/src/islands/issue-list/HeaderRow.tsx
++++ b/apps/web/src/islands/issue-list/HeaderRow.tsx
+@@ -1,3 +1,4 @@
++import { PlusIcon } from "@heroicons/react/24/outline";
+ import { getBacklogIssues, type Issue } from "../board-utils";
+ import { Button } from "../ui/Button";
+ import type { ViewMode } from "./types-view";
+@@ -61,7 +62,7 @@ export default function HeaderRow({
+ 			<div class="flex gap-2 items-center max-sm:justify-between">
+ 				{projectsCount > 0 && (
+ 					<Button variant="primary" size="sm" onClick={openCreateModal}>
+-						+ New issue
++						<PlusIcon className="h-4 w-4" aria-hidden="true" /> New issue
+ 					</Button>
+ 				)}
+ 
 diff --git a/apps/web/src/islands/issue-list/IssueListLayout.tsx b/apps/web/src/islands/issue-list/IssueListLayout.tsx
 index b7735c8..1977864 100644
 --- a/apps/web/src/islands/issue-list/IssueListLayout.tsx
@@ -5224,6 +6457,85 @@ index 36f66c8..d6acc65 100644
  			statuses={statuses}
  			updatingId={updatingId}
  			updatingPriorityId={updatingPriorityId}
+diff --git a/apps/web/src/islands/issue-list/SavedViewsControl.tsx b/apps/web/src/islands/issue-list/SavedViewsControl.tsx
+index 35f0d18..6d7f320 100644
+--- a/apps/web/src/islands/issue-list/SavedViewsControl.tsx
++++ b/apps/web/src/islands/issue-list/SavedViewsControl.tsx
+@@ -1,3 +1,4 @@
++import { XMarkIcon } from "@heroicons/react/24/outline";
+ import Select, { type SelectOption } from "../ui/Select";
+ import type { useSavedViews } from "./useSavedViews";
+ 
+@@ -75,7 +76,7 @@ function SaveViewControl({ saved }: { saved: Saved }) {
+ 				}}
+ 				class="bg-transparent border-none text-text-muted cursor-pointer text-base px-1 leading-none"
+ 			>
+-				×
++				<XMarkIcon className="h-4 w-4" aria-hidden="true" />
+ 			</button>
+ 		</div>
+ 	);
+diff --git a/apps/web/src/islands/issue-list/SearchBox.tsx b/apps/web/src/islands/issue-list/SearchBox.tsx
+index 8b36c44..c40a8a8 100644
+--- a/apps/web/src/islands/issue-list/SearchBox.tsx
++++ b/apps/web/src/islands/issue-list/SearchBox.tsx
+@@ -1,3 +1,4 @@
++import { XMarkIcon } from "@heroicons/react/24/outline";
+ import type { RefObject } from "preact";
+ 
+ export default function SearchBox({
+@@ -33,7 +34,7 @@ export default function SearchBox({
+ 					}}
+ 					class="bg-transparent border-none text-text-muted cursor-pointer text-base px-1 leading-none"
+ 				>
+-					×
++					<XMarkIcon className="h-4 w-4" aria-hidden="true" />
+ 				</button>
+ 			)}
+ 		</div>
+diff --git a/apps/web/src/islands/issue-list/SprintBannerSection.tsx b/apps/web/src/islands/issue-list/SprintBannerSection.tsx
+index 600a8ae..aaa3b6b 100644
+--- a/apps/web/src/islands/issue-list/SprintBannerSection.tsx
++++ b/apps/web/src/islands/issue-list/SprintBannerSection.tsx
+@@ -1,3 +1,4 @@
++import { XMarkIcon } from "@heroicons/react/24/outline";
+ import type { Dispatch, StateUpdater } from "preact/hooks";
+ import { useState } from "preact/hooks";
+ import { apiFetch } from "../../utils/api-client";
+@@ -274,9 +275,9 @@ function SprintBannerView({
+ 				<button
+ 					type="button"
+ 					onClick={() => setFilterSprintId("")}
+-					class="ml-auto py-[0.2rem] px-2 rounded border border-border bg-bg text-text-muted cursor-pointer text-[0.78rem]"
++					class="ml-auto py-[0.2rem] px-2 rounded border border-border bg-bg text-text-muted cursor-pointer text-[0.78rem] inline-flex items-center gap-1"
+ 				>
+-					✕ Clear sprint
++					<XMarkIcon className="h-4 w-4" aria-hidden="true" /> Clear sprint
+ 				</button>
+ 			</div>
+ 			{sprintDetail.goal && <p class="mt-1 text-sm text-text-muted m-0">{sprintDetail.goal}</p>}
+diff --git a/apps/web/src/islands/issue-list/Toolbar.tsx b/apps/web/src/islands/issue-list/Toolbar.tsx
+index 9d1e829..4b561a5 100644
+--- a/apps/web/src/islands/issue-list/Toolbar.tsx
++++ b/apps/web/src/islands/issue-list/Toolbar.tsx
+@@ -1,3 +1,4 @@
++import { ArrowDownIcon, ArrowUpIcon } from "@heroicons/react/24/outline";
+ import type { RefObject } from "preact";
+ import type { Dispatch, StateUpdater } from "preact/hooks";
+ import { useState } from "preact/hooks";
+@@ -148,7 +149,11 @@ function SortControls({
+ 				aria-label={sortDir === "asc" ? "Sort descending" : "Sort ascending"}
+ 				onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
+ 			>
+-				{sortDir === "asc" ? "↑" : "↓"}
++				{sortDir === "asc" ? (
++					<ArrowUpIcon className="h-4 w-4" aria-hidden="true" />
++				) : (
++					<ArrowDownIcon className="h-4 w-4" aria-hidden="true" />
++				)}
+ 			</Button>
+ 		</span>
+ 	);
 diff --git a/apps/web/src/islands/issue-list/derive.test.ts b/apps/web/src/islands/issue-list/derive.test.ts
 index dc49445..bb34bda 100644
 --- a/apps/web/src/islands/issue-list/derive.test.ts
@@ -5236,6 +6548,32 @@ index dc49445..bb34bda 100644
  		...overrides,
  	};
  }
+diff --git a/apps/web/src/islands/issue-list/issue-render-helpers.tsx b/apps/web/src/islands/issue-list/issue-render-helpers.tsx
+index 2c57847..f1f15e7 100644
+--- a/apps/web/src/islands/issue-list/issue-render-helpers.tsx
++++ b/apps/web/src/islands/issue-list/issue-render-helpers.tsx
+@@ -1,3 +1,4 @@
++import { ArrowDownIcon, ArrowUpIcon } from "@heroicons/react/24/outline";
+ import { formatIssueRef } from "../../lib/issue-ref";
+ import { statusDisplayName } from "../../lib/status";
+ import { PRIORITY_OPTIONS } from "../../utils/issue-utils";
+@@ -135,7 +136,15 @@ export function SortableHeader({
+ 				].join(" ")}
+ 			>
+ 				{label}
+-				{active && <span aria-hidden="true">{sortDir === "asc" ? " ↑" : " ↓"}</span>}
++				{active && (
++					<span aria-hidden="true" className="inline-flex">
++						{sortDir === "asc" ? (
++							<ArrowUpIcon className="h-3.5 w-3.5" aria-hidden="true" />
++						) : (
++							<ArrowDownIcon className="h-3.5 w-3.5" aria-hidden="true" />
++						)}
++					</span>
++				)}
+ 			</button>
+ 		</th>
+ 	);
 diff --git a/apps/web/src/islands/issue-list/types.ts b/apps/web/src/islands/issue-list/types.ts
 index 07d114b..1ae946c 100644
 --- a/apps/web/src/islands/issue-list/types.ts
@@ -5457,10 +6795,10 @@ index 904ab25..9c9e4e4 100644
  		openCreateModal,
 diff --git a/apps/web/src/islands/ui/MultiSelect.test.tsx b/apps/web/src/islands/ui/MultiSelect.test.tsx
 new file mode 100644
-index 0000000..bef2782
+index 0000000..04c5b11
 --- /dev/null
 +++ b/apps/web/src/islands/ui/MultiSelect.test.tsx
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,122 @@
 +// MultiSelect island — canonical interaction test.
 +//
 +// Same pattern as Select.test.tsx: render with props, drive it with fireEvent,
@@ -5531,15 +6869,28 @@ index 0000000..bef2782
 +		expect(onChange).toHaveBeenCalledWith(["b"]);
 +	});
 +
-+	it("marks selected options with aria-selected and a check", () => {
++	it("marks selected options with aria-selected and exactly one check icon", () => {
 +		render(
-+			<MultiSelect values={["a"]} options={OPTIONS} onChange={() => {}} ariaLabel="Assignees" />
++			<MultiSelect
++				values={["a", "b"]}
++				options={OPTIONS}
++				onChange={() => {}}
++				ariaLabel="Assignees"
++			/>
 +		);
 +		openMenu();
 +		const ana = screen.getByRole("option", { name: "Ana" });
 +		expect(ana.getAttribute("aria-selected")).toBe("true");
-+		expect(ana.textContent).toContain("✓");
-+		expect(screen.getByRole("option", { name: "Ben" }).getAttribute("aria-selected")).toBe("false");
++		// One Heroicons check per selected row, in the left slot: the old text
++		// check in the slot plus the CSS ::after check rendered two (Dec 2026,
++		// DFCC-1 screenshot).
++		expect(ana.querySelectorAll(".select-option-check svg")).toHaveLength(1);
++		expect(
++			screen.getByRole("option", { name: "Ben" }).querySelectorAll(".select-option-check svg")
++		).toHaveLength(1);
++		const cid = screen.getByRole("option", { name: "Cid" });
++		expect(cid.getAttribute("aria-selected")).toBe("false");
++		expect(cid.querySelectorAll(".select-option-check svg")).toHaveLength(0);
 +	});
 +
 +	it("toggles the highlighted option with Enter and closes with Escape", () => {
@@ -5572,10 +6923,11 @@ index 0000000..bef2782
 +});
 diff --git a/apps/web/src/islands/ui/MultiSelect.tsx b/apps/web/src/islands/ui/MultiSelect.tsx
 new file mode 100644
-index 0000000..55bf78a
+index 0000000..5a2d5e6
 --- /dev/null
 +++ b/apps/web/src/islands/ui/MultiSelect.tsx
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,220 @@
++import { CheckIcon, ChevronDownIcon } from "@heroicons/react/24/outline";
 +import type { Ref } from "preact";
 +import { useCallback, useEffect, useId, useRef, useState } from "preact/hooks";
 +import { Portal } from "./Popover";
@@ -5740,7 +7092,7 @@ index 0000000..55bf78a
 +			>
 +				<span>{label}</span>
 +				<span class="select-caret" aria-hidden="true">
-+					▾
++					<ChevronDownIcon className="h-4 w-4" />
 +				</span>
 +			</button>
 +			{open &&
@@ -5779,7 +7131,7 @@ index 0000000..55bf78a
 +										onClick={() => toggle(i)}
 +									>
 +										<span class="select-option-check" aria-hidden="true">
-+											{selected ? "✓" : ""}
++											{selected ? <CheckIcon className="h-4 w-4" /> : null}
 +										</span>
 +										<span class="grow">{opt.label}</span>
 +									</li>
@@ -5795,11 +7147,55 @@ index 0000000..55bf78a
 +		</div>
 +	);
 +}
+diff --git a/apps/web/src/islands/ui/Select.test.tsx b/apps/web/src/islands/ui/Select.test.tsx
+index 64feccf..5e288cd 100644
+--- a/apps/web/src/islands/ui/Select.test.tsx
++++ b/apps/web/src/islands/ui/Select.test.tsx
+@@ -58,7 +58,8 @@ describe("Select", () => {
+ 		render(<Select value="" options={OPTIONS} onChange={() => {}} ariaLabel="Status" />);
+ 		// No option has value "", so the trigger falls back to the raw value ("").
+ 		const button = screen.getByRole("combobox", { name: "Status" });
+-		expect(button.textContent).toContain("▾");
++		// The caret is a Heroicons chevron now, not a text glyph.
++		expect(button.querySelector(".select-caret svg")).not.toBeNull();
+ 	});
+ 
+ 	it("renders the selected option's label when value matches", () => {
+@@ -167,6 +168,15 @@ describe("Select — per-item action (PROJ-565)", () => {
+ 			"true"
+ 		);
+ 		expect(screen.getByRole("option", { name: "Beta" }).getAttribute("data-selected")).toBeNull();
++		// Exactly one Heroicons check, in the left slot — the old CSS ::after
++		// check plus an inline check rendered two (Dec 2026, DFCC-1). The
++		// action button's own X is outside the check slot, so it is not counted.
++		expect(
++			screen.getByRole("option", { name: "Alpha" }).querySelectorAll(".select-option-check svg")
++		).toHaveLength(1);
++		expect(
++			screen.getByRole("option", { name: "Beta" }).querySelectorAll(".select-option-check svg")
++		).toHaveLength(0);
+ 	});
+ 
+ 	it("runs the highlighted option's action on Backspace/Delete, keyboard-only", () => {
 diff --git a/apps/web/src/islands/ui/Select.tsx b/apps/web/src/islands/ui/Select.tsx
-index e26e1e9..5429ba2 100644
+index e26e1e9..901bf2e 100644
 --- a/apps/web/src/islands/ui/Select.tsx
 +++ b/apps/web/src/islands/ui/Select.tsx
-@@ -69,7 +69,8 @@ export function computeMenuPosition(rect: DOMRect): MenuPos {
+@@ -1,3 +1,4 @@
++import { CheckIcon, ChevronDownIcon, XMarkIcon } from "@heroicons/react/24/outline";
+ import type { JSX, Ref } from "preact";
+ import { useCallback, useEffect, useId, useRef, useState } from "preact/hooks";
+ import { Portal } from "./Popover";
+@@ -11,7 +12,7 @@ export interface SelectOption {
+ 	 */
+ 	action?: {
+ 		ariaLabel: string;
+-		/** Defaults to "×". */
++		/** Defaults to an X close icon. */
+ 		icon?: string;
+ 		onClick: () => void;
+ 	};
+@@ -69,7 +70,8 @@ export function computeMenuPosition(rect: DOMRect): MenuPos {
  // *reposition* on scroll and height-only resizes. CD-294: iOS fires `resize` on
  // keyboard show/hide and on Safari chrome collapsing, so closing there made
  // every dropdown vanish the moment it was tapped.
@@ -5809,7 +7205,7 @@ index e26e1e9..5429ba2 100644
  	open: boolean,
  	close: () => void,
  	reposition: () => void,
-@@ -116,7 +117,8 @@ function useCloseOnOutside(
+@@ -116,7 +118,8 @@ function useCloseOnOutside(
  }
  
  // PROJ-848: the page behind an open mobile sheet must not scroll.
@@ -5819,8 +7215,39 @@ index e26e1e9..5429ba2 100644
  	useEffect(() => {
  		if (!active) return;
  		const prev = document.body.style.overflow;
+@@ -293,6 +296,12 @@ function SelectMenu({
+ 						onChoose(i);
+ 					}}
+ 				>
++					{/* The selected option's check is the same left slot MultiSelect
++					    uses; the old CSS ::after check is gone, so without this
++					    the single-select would show no selected marker at all. */}
++					<span class="select-option-check" aria-hidden="true">
++						{opt.value === value ? <CheckIcon className="h-4 w-4" /> : null}
++					</span>
+ 					{opt.action ? <span class="grow">{opt.label}</span> : opt.label}
+ 					{opt.action && (
+ 						<button
+@@ -304,7 +313,7 @@ function SelectMenu({
+ 							}}
+ 							class="ml-auto bg-transparent border-none cursor-pointer text-text-muted px-[0.2rem] py-0 text-[0.85rem] leading-none shrink-0"
+ 						>
+-							{opt.action.icon ?? "×"}
++							{opt.action.icon ?? <XMarkIcon className="h-4 w-4" />}
+ 						</button>
+ 					)}
+ 				</li>
+@@ -444,7 +453,7 @@ export default function Select({
+ 			>
+ 				<span>{label}</span>
+ 				<span class="select-caret" aria-hidden="true">
+-					▾
++					<ChevronDownIcon className="h-4 w-4" />
+ 				</span>
+ 			</button>
+ 			{open &&
 diff --git a/apps/web/src/layouts/Base.astro b/apps/web/src/layouts/Base.astro
-index 926d7c3..5f6451e 100644
+index 926d7c3..93e9732 100644
 --- a/apps/web/src/layouts/Base.astro
 +++ b/apps/web/src/layouts/Base.astro
 @@ -26,6 +26,7 @@ const isActive = (href: string): boolean =>
@@ -5831,16 +7258,69 @@ index 926d7c3..5f6451e 100644
    { href: '/my-issues', label: 'My Issues', icon: 'my-issues' },
    { href: '/settings/groups', label: 'Groups', icon: 'groups', glossaryId: 'groups' },
    { href: '/settings/tokens', label: 'Connect Agent', icon: 'tokens', glossaryId: 'tokens' },
-@@ -193,6 +194,9 @@ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?:
-           <a href="/help" class="theme-toggle" aria-label="Help — glossary of terms" title="Help">
-             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-           </a>
-+          <a href="/settings/resources" class="theme-toggle" aria-label="Settings — Cloudflare resource limits" title="Settings">
-+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-+          </a>
-           <button class="theme-toggle" type="button" aria-label="Theme">
-             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+@@ -146,7 +147,7 @@ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?:
+             aria-controls="app-sidebar"
+             aria-expanded="false"
+           >
+-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
++            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5"/></svg>
            </button>
+           <a href="/" class="topbar-brand">
+             <span class="brand-mark">P</span>
+@@ -169,16 +170,16 @@ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?:
+                 aria-label={item.label}
+               >
+                 {item.icon === 'projects' && (
+-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
++                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z"/></svg>
+                 )}
+                 {item.icon === 'my-issues' && (
+-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
++                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.75 6a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0ZM4.501 20.118a7.5 7.5 0 0 1 14.998 0A17.933 17.933 0 0 1 12 21.75c-2.676 0-5.216-.584-7.499-1.632Z"/></svg>
+                 )}
+                 {item.icon === 'groups' && (
+-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
++                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 19.128a9.38 9.38 0 0 0 2.625.372 9.337 9.337 0 0 0 4.121-.952 4.125 4.125 0 0 0-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 0 1 8.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0 1 11.964-3.07M12 6.375a3.375 3.375 0 1 1-6.75 0 3.375 3.375 0 0 1 6.75 0Zm8.25 2.25a2.625 2.625 0 1 1-5.25 0 2.625 2.625 0 0 1 5.25 0Z"/></svg>
+                 )}
+                 {item.icon === 'tokens' && (
+-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
++                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.5 10.5V6.75a4.5 4.5 0 1 0-9 0v3.75m-.75 11.25h10.5a2.25 2.25 0 0 0 2.25-2.25v-6.75a2.25 2.25 0 0 0-2.25-2.25H6.75a2.25 2.25 0 0 0-2.25 2.25v6.75a2.25 2.25 0 0 0 2.25 2.25Z"/></svg>
+                 )}
+                 <span class="link-label">{item.label}</span>
+               </a>
+@@ -191,13 +192,16 @@ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?:
+ 
+         <div class="sidebar-footer">
+           <a href="/help" class="theme-toggle" aria-label="Help — glossary of terms" title="Help">
+-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
++            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12v-.008Z"/></svg>
++          </a>
++          <a href="/settings/resources" class="theme-toggle" aria-label="Settings — Cloudflare resource limits" title="Settings">
++            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z"/><path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"/></svg>
+           </a>
+           <button class="theme-toggle" type="button" aria-label="Theme">
+-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
++            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg>
+           </button>
+           <button class="theme-toggle sidebar-collapse-toggle" type="button" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="app-sidebar">
+-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="10" y1="4" x2="10" y2="20"/></svg>
++            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18.75 4.5-7.5 7.5 7.5 7.5m-6-15L5.25 12l7.5 7.5"/></svg>
+           </button>
+         </div>
+         <div class="sidebar-version">v{appVersion}</div>
+@@ -259,9 +263,9 @@ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?:
+         var ORDER = ['system', 'light', 'dark'];
+         var LABELS = { system: 'System', light: 'Light', dark: 'Dark' };
+         var ICONS = {
+-          system: '<rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+-          light: '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>',
+-          dark: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>'
++          system: '<path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/>',
++          light: '<path d="M12 3v2.25m6.364.386-1.591 1.591M21 12h-2.25m-.386 6.364-1.591-1.591M12 18.75V21m-4.773-4.227-1.591 1.591M5.25 12H3m4.227-4.773L5.636 5.636M15.75 12a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0Z"/>',
++          dark: '<path d="M21.752 15.002A9.72 9.72 0 0 1 18 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 0 0 3 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 0 0 9.002-5.998Z"/>'
+         };
+ 
+         function getCurrentState() {
 diff --git a/apps/web/src/lib/project-context.ts b/apps/web/src/lib/project-context.ts
 index 26a2de3..fb44055 100644
 --- a/apps/web/src/lib/project-context.ts
@@ -5882,7 +7362,7 @@ index 0000000..6693963
 +  </div>
 +</Base>
 diff --git a/apps/web/src/styles/components.css b/apps/web/src/styles/components.css
-index b6a1700..18725c1 100644
+index b6a1700..2cfb736 100644
 --- a/apps/web/src/styles/components.css
 +++ b/apps/web/src/styles/components.css
 @@ -4,10 +4,10 @@
@@ -5963,7 +7443,20 @@ index b6a1700..18725c1 100644
  .select-option:hover,
  .select-option.highlighted {
  	background: var(--surface);
-@@ -247,7 +256,7 @@
+@@ -141,12 +150,6 @@
+ .select-option[data-selected="true"] {
+ 	font-weight: 600;
+ }
+-.select-option[data-selected="true"]::after {
+-	content: "✓";
+-	margin-left: auto;
+-	font-size: 0.75rem;
+-	color: var(--accent);
+-}
+ 
+ /* PROJ-397: the hand-rolled Select (islands/Select.tsx) shrink-wraps to
+    its label by default, producing a ragged, uneven grid when several
+@@ -247,7 +250,7 @@
  	left: 0;
  	width: 16rem;
  	max-width: min(16rem, 80vw);
@@ -5972,7 +7465,7 @@ index b6a1700..18725c1 100644
  	border-radius: var(--radius-md);
  	font-weight: normal;
  	text-transform: none;
-@@ -257,7 +266,7 @@
+@@ -257,7 +260,7 @@
  	width: 14rem;
  	max-width: min(14rem, 85vw);
  	border-radius: var(--radius-lg);
@@ -5981,7 +7474,7 @@ index b6a1700..18725c1 100644
  	font-size: 0.875rem;
  }
  
-@@ -270,7 +279,7 @@
+@@ -270,7 +273,7 @@
  	display: inline-flex;
  	align-items: center;
  	gap: 0.5rem;
@@ -5990,7 +7483,7 @@ index b6a1700..18725c1 100644
  	border: 1px solid var(--border);
  	border-radius: var(--radius-full);
  	background: none;
-@@ -336,11 +345,11 @@
+@@ -336,11 +339,11 @@
  	width: 14rem;
  	max-width: min(14rem, 85vw);
  	border-radius: var(--radius-lg);
@@ -6004,7 +7497,7 @@ index b6a1700..18725c1 100644
  	border-bottom: 1px solid var(--border);
  	margin-bottom: 0.25rem;
  }
-@@ -376,7 +385,7 @@
+@@ -376,7 +379,7 @@
  }
  
  .preferences-section {
@@ -6013,7 +7506,7 @@ index b6a1700..18725c1 100644
  	border-top: 1px solid var(--border);
  	margin-top: 0.25rem;
  }
-@@ -443,10 +452,10 @@
+@@ -443,10 +446,10 @@
  
  .prose .link-card__link {
  	display: flex;
@@ -6249,6 +7742,31 @@ index 0000000..2cb28a9
 +		);
 +	});
 +});
+diff --git a/apps/web/src/test/heroicons.test.tsx b/apps/web/src/test/heroicons.test.tsx
+new file mode 100644
+index 0000000..113f6fa
+--- /dev/null
++++ b/apps/web/src/test/heroicons.test.tsx
+@@ -0,0 +1,19 @@
++// Scratch probe: does a Heroicons React component render as a Preact VNode
++// under vitest (react aliased to preact/compat)? Deleted after the probe.
++import { CheckIcon } from "@heroicons/react/24/outline";
++import { render, screen } from "@testing-library/preact";
++import { describe, expect, it } from "vitest";
++
++describe("heroicons compat probe", () => {
++	it("renders a CheckIcon svg", () => {
++		render(
++			<span>
++				<CheckIcon className="h-4 w-4" aria-hidden="true" />
++			</span>
++		);
++		const svg = document.querySelector("svg");
++		expect(svg).not.toBeNull();
++		expect(svg?.getAttribute("viewBox")).toBe("0 0 24 24");
++		expect(screen.getByText("", { selector: "span" })).toBeTruthy();
++	});
++});
 diff --git a/apps/web/src/utils/api-client.test.ts b/apps/web/src/utils/api-client.test.ts
 index 5db4af5..3a87bc0 100644
 --- a/apps/web/src/utils/api-client.test.ts
@@ -6470,6 +7988,35 @@ index 0000000..4079fbb
 +	if (!projectId) return null;
 +	return projects.find((p) => p.id === projectId)?.color ?? null;
 +}
+diff --git a/apps/web/vitest.config.ts b/apps/web/vitest.config.ts
+index 214c9c4..2e3d7b0 100644
+--- a/apps/web/vitest.config.ts
++++ b/apps/web/vitest.config.ts
+@@ -6,7 +6,24 @@ import { defineConfig } from 'vitest/config';
+ // which is load-bearing: point tsconfig's jsxImportSource at anything but preact and every .tsx
+ // test fails to transform.
+ export default defineConfig({
++  resolve: {
++    // Same alias the Astro build gets from preact({ compat: true }): React
++    // component libraries (e.g. @heroicons/react) resolve react to
++    // preact/compat, so their createElement calls produce Preact VNodes.
++    alias: [
++      { find: /^react$/, replacement: "preact/compat" },
++      { find: /^react\/jsx-runtime$/, replacement: "preact/jsx-runtime" },
++    ],
++  },
+   test: {
++    // @heroicons/react must be transformed (not externalized) or its
++    // require("react") resolves to real React in the pnpm store and its
++    // elements come back as foreign objects Preact cannot render.
++    server: {
++      deps: {
++        inline: ["@heroicons/react"],
++      },
++    },
+     environment: 'jsdom',
+     setupFiles: ['./src/test/setup.ts'],
+     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
 diff --git a/biome.json b/biome.json
 index 063c11d..031693b 100644
 --- a/biome.json
@@ -6484,106 +8031,138 @@ index 063c11d..031693b 100644
  				"rules": {
  					"a11y": {
 diff --git a/bundle-budget.json b/bundle-budget.json
-index 4d1abcc..2cd9e0b 100644
+index 4d1abcc..2817a70 100644
 --- a/bundle-budget.json
 +++ b/bundle-budget.json
-@@ -1,59 +1,62 @@
+@@ -1,59 +1,71 @@
  {
    "initial": {
 -    "AccessPending.js": 726,
 -    "AccountMenu.js": 2017,
-+    "AccessPending.js": 730,
-+    "AccountMenu.js": 2018,
-     "Badge.js": 150,
+-    "Badge.js": 150,
++    "AccessPending.js": 1031,
++    "AccountMenu.js": 2054,
++    "ArrowRightIcon.js": 367,
++    "Badge.js": 149,
      "Base.astro_astro_type_script_index_0_lang.js": 594,
      "Base.astro_astro_type_script_index_1_lang.js": 128,
-     "Button.js": 329,
-     "Card.js": 341,
+-    "Button.js": 329,
+-    "Card.js": 341,
++    "Button.js": 328,
++    "Card.js": 339,
++    "CheckIcon.js": 358,
++    "ChevronDownIcon.js": 357,
++    "ChevronRightIcon.js": 353,
      "ClientRouter.astro_astro_type_script_index_0_lang.js": 5534,
 -    "ConnectAgentGuide.js": 863,
 -    "ConnectorManager.js": 1668,
-+    "ConnectAgentGuide.js": 866,
-+    "ConnectorManager.js": 1671,
-     "Dialog.js": 917,
-     "EmptyState.js": 291,
-     "EpicList.js": 3842,
+-    "Dialog.js": 917,
+-    "EmptyState.js": 291,
+-    "EpicList.js": 3842,
 -    "FeedbackSourceDetail.js": 4372,
 -    "FeedbackSourceGrid.js": 2293,
 -    "FiltersPopover.js": 2738,
-+    "FeedbackSourceDetail.js": 4374,
-+    "FeedbackSourceGrid.js": 2295,
-+    "FiltersPopover.js": 2837,
-     "GlossaryHelp.js": 1108,
+-    "GlossaryHelp.js": 1108,
 -    "GroupManager.js": 4196,
-+    "GroupManager.js": 4198,
-     "Input.js": 306,
+-    "Input.js": 306,
 -    "IssueDetail.js": 11108,
 -    "IssueList.js": 12328,
 -    "LazyMarkdownEditor.js": 783,
 -    "MetricsDashboard.js": 7670,
 -    "MyIssues.js": 1769,
-+    "IssueDetail.js": 11721,
-+    "IssueList.js": 13384,
-+    "LazyMarkdownEditor.js": 784,
-+    "MetricsDashboard.js": 7668,
-+    "MultiSelect.js": 1289,
-+    "MyIssues.js": 1767,
++    "ConnectAgentGuide.js": 865,
++    "ConnectorManager.js": 1667,
++    "Dialog.js": 916,
++    "EmptyState.js": 289,
++    "EpicList.js": 3874,
++    "ExclamationTriangleIcon.js": 454,
++    "FeedbackSourceDetail.js": 4424,
++    "FeedbackSourceGrid.js": 2374,
++    "FiltersPopover.js": 3139,
++    "GlossaryHelp.js": 1135,
++    "GroupManager.js": 4180,
++    "InformationCircleIcon.js": 433,
++    "Input.js": 305,
++    "IssueDetail.js": 12106,
++    "IssueList.js": 13458,
++    "LazyMarkdownEditor.js": 800,
++    "LinkIcon.js": 457,
++    "MetricsDashboard.js": 7703,
++    "MultiSelect.js": 1334,
++    "MyIssues.js": 1765,
      "OfflineBanner.js": 377,
-     "Popover.js": 570,
+-    "Popover.js": 570,
 -    "ProjectLanding.js": 3294,
 -    "ProjectList.js": 2458,
 -    "ProjectNav.js": 2163,
 -    "Select.js": 2064,
 -    "ShareView.js": 1690,
 -    "SprintManager.js": 4421,
-+    "ProjectLanding.js": 4263,
-+    "ProjectList.js": 2497,
-+    "ProjectNav.js": 2236,
-+    "ResourceLimits.js": 1335,
-+    "Select.js": 2075,
-+    "ShareView.js": 1692,
-+    "SprintManager.js": 4423,
-     "Switch.js": 302,
-     "Table.js": 390,
+-    "Switch.js": 302,
+-    "Table.js": 390,
 -    "TokenManager.js": 3885,
 -    "WikiPage.js": 17598,
 -    "api-client.js": 1139,
 -    "board-utils.js": 637,
-+    "TokenManager.js": 3886,
-+    "WikiPage.js": 17602,
++    "PlusIcon.js": 359,
++    "Popover.js": 572,
++    "ProjectLanding.js": 4290,
++    "ProjectList.js": 2536,
++    "ProjectNav.js": 2267,
++    "ResourceLimits.js": 1329,
++    "Select.js": 2372,
++    "ShareView.js": 1796,
++    "SprintManager.js": 4497,
++    "Switch.js": 301,
++    "Table.js": 389,
++    "TokenManager.js": 3949,
++    "WikiPage.js": 17741,
 +    "api-client.js": 1202,
 +    "board-utils.js": 841,
      "brand.js": 891,
      "client.js": 811,
++    "compat.module.js": 2431,
      "date-input.js": 322,
      "drafts.js": 354,
-     "flow-charts.js": 23801,
+-    "flow-charts.js": 23801,
 -    "global.css": 14913,
-+    "global.css": 15000,
++    "flow-charts.js": 23802,
++    "global.css": 15012,
      "issue-ref.js": 145,
-     "issue-utils.js": 102,
+-    "issue-utils.js": 102,
++    "issue-utils.js": 412,
      "jsxRuntime.module.js": 310,
 -    "link-cards.js": 1529,
 +    "link-cards.js": 1531,
      "markdown.js": 24845,
 -    "paginate.js": 445,
+-    "preact-signals.js": 8207,
 +    "paginate.js": 448,
-     "preact-signals.js": 8207,
++    "preact-signals.js": 8246,
      "preload-helper.js": 764,
 -    "project-context.js": 701,
 -    "public-viewer.js": 265,
 +    "project-color.js": 362,
-+    "project-context.js": 707,
++    "project-context.js": 706,
 +    "public-viewer.js": 269,
      "rolldown-runtime.js": 422,
      "slugify.js": 109,
      "status.js": 70,
-@@ -165,6 +168,6 @@
+@@ -61,7 +73,7 @@
+     "workspace.js": 155
+   },
+   "lazy": {
+-    "MarkdownEditor.js": 176258,
++    "MarkdownEditor.js": 176585,
+     "abnfDiagram-N423BO3Z.js": 901,
+     "arc.js": 1463,
+     "architecture-TIHT7OUA.js": 135,
+@@ -165,6 +177,6 @@
      "xychartDiagram-ELKLHX3M.js": 11650
    },
    "api": {
 -    "worker.js": 414886
-+    "worker.js": 420965
++    "worker.js": 421053
    }
  }
 diff --git a/packages/db/migrations/0083_project_color.sql b/packages/db/migrations/0083_project_color.sql
@@ -6690,3 +8269,118 @@ index d52a8d1..0a8e52a 100644
  export const issueComments = sqliteTable(
  	"issue_comments",
  	{
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 5d3f4dd..cee193a 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -127,6 +127,9 @@ importers:
+       '@codemirror/view':
+         specifier: ^6.43.8
+         version: 6.43.8
++      '@heroicons/react':
++        specifier: ^2.2.0
++        version: 2.2.0(react@19.3.1)
+       '@preact/signals':
+         specifier: ^2.11.1
+         version: 2.11.1(preact@10.29.8)
+@@ -170,6 +173,9 @@ importers:
+       '@testing-library/preact':
+         specifier: ^3.2.0
+         version: 3.2.4(preact@10.29.8)
++      '@types/react':
++        specifier: ^19.3.3
++        version: 19.3.3
+       '@vite-pwa/astro':
+         specifier: ^1.2.0
+         version: 1.2.0(astro@7.2.1(@astrojs/markdown-remark@7.2.2)(@emnapi/core@1.11.1)(@emnapi/runtime@1.11.3)(@types/node@26.2.0)(jiti@2.7.0)(terser@5.50.0)(tsx@4.23.12)(yaml@2.9.0))(vite-plugin-pwa@1.3.0(vite@8.1.3(@types/node@26.2.0)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.50.0)(tsx@4.23.12)(yaml@2.9.0))(workbox-build@7.4.1)(workbox-window@7.4.1))
+@@ -1073,6 +1079,7 @@ packages:
+ 
+   '@cloudflare/vitest-pool-workers@0.21.3':
+     resolution: {integrity: sha512-jCoGRQ6FlsP5adp1GJISvITOGdTHTpsWOq3KkSGIfeDY/5RKjTUagDwaXjpqBXY5gAk6id/QbgnGuCTAg6lSTQ==}
++    deprecated: '@cloudflare/vitest-pool-workers has been renamed to @cloudflare/vitest-plugin. This package will not receive future updates.'
+     peerDependencies:
+       '@vitest/runner': ^4.1.0
+       '@vitest/snapshot': ^4.1.0
+@@ -1560,6 +1567,11 @@ packages:
+   '@expressive-code/plugin-text-markers@0.44.1':
+     resolution: {integrity: sha512-B3BsJoJ8CFMlcIX9f+X9tcI3C4zPDO601+YuLi9GheSTNro7ZfqSjLptMQKBHOWZvxnAtY5zvIX7iO/qtBhNBg==}
+ 
++  '@heroicons/react@2.2.0':
++    resolution: {integrity: sha512-LMcepvRaS9LYHJGsF0zzmgKCUim/X3N/DQKc4jepAXJ7l8QxJ1PmxJzqplF2Z3FE4PqBAIGyJAQ/w4B5dsqbtQ==}
++    peerDependencies:
++      react: '>= 16 || ^19.0.0-rc'
++
+   '@iconify/types@2.0.0':
+     resolution: {integrity: sha512-+wluvCrRhXrhyOmRDJ3q8mux9JkKy5SJ/v8ol2tu4FVjyYvtEzkc/3pK15ET6RKg4b4w4BmTk1+gsCUhf21Ykg==}
+ 
+@@ -2613,6 +2625,9 @@ packages:
+   '@types/picomatch@4.0.3':
+     resolution: {integrity: sha512-iG0T6+nYJ9FAPmx9SsUlnwcq1ZVRuCXcVEvWnntoPlrOpwtSTKNDC9uVAxTsC3PUvJ+99n4RpAcNgBbHX3JSnQ==}
+ 
++  '@types/react@19.3.3':
++    resolution: {integrity: sha512-K8uWpJc4teiuOPdiP1umjeA9rGMgVPiXuoL66fcS1QlwBT1WMqY8PORmub9FadopIs+RCW6siYEs7Lpq+vDlog==}
++
+   '@types/resolve@1.20.2':
+     resolution: {integrity: sha512-60BCwRFOZCQhDncwQdxxeOEEkbc5dIMccYLwbxsS4TUNeVECQ/pBJ0j09mrHOl/JJvpRPGwO9SvE4nR2Nb/a4Q==}
+ 
+@@ -3218,6 +3233,9 @@ packages:
+     resolution: {integrity: sha512-0LrrStPOdJj+SPCCrGhzryycLjwcgUSHBtxNA8aIDxf0GLsRh1cKYhB00Gd1lDOS4yGH69+SNn13+TWbVHETFQ==}
+     engines: {node: ^10 || ^12.20.0 || ^14.13.0 || >=15.0.0, npm: '>=7.0.0'}
+ 
++  csstype@3.2.4:
++    resolution: {integrity: sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==}
++
+   cytoscape-cose-bilkent@4.1.0:
+     resolution: {integrity: sha512-wgQlVIUJF13Quxiv5e1gstZ08rnZj2XaLHGoFMYXz7SkNfCDOOteKBE6SYRfA9WxxI/iBc3ajfDoc6hb/MRAHQ==}
+     peerDependencies:
+@@ -4864,6 +4882,10 @@ packages:
+   react-is@17.0.2:
+     resolution: {integrity: sha512-w2GsyukL62IJnlaff/nRegPQR94C/XXamvMWmSHRJ4y7Ts/4ocGRmTHvOs8PSE6pB3dWOrD/nueuU5sduBsQ4w==}
+ 
++  react@19.3.1:
++    resolution: {integrity: sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw==}
++    engines: {node: '>=0.10.0'}
++
+   readdirp@4.1.2:
+     resolution: {integrity: sha512-GDhwkLfywWL2s6vEjyhri+eXmfH6j1L7JE27WhqLeYzoh/A3DBaYGEj2H/HFZCn/kMfim73FXxEJTw06WtxQwg==}
+     engines: {node: '>= 14.18.0'}
+@@ -7435,6 +7457,10 @@ snapshots:
+     dependencies:
+       '@expressive-code/core': 0.44.1
+ 
++  '@heroicons/react@2.2.0(react@19.3.1)':
++    dependencies:
++      react: 19.3.1
++
+   '@iconify/types@2.0.0': {}
+ 
+   '@iconify/utils@3.1.4':
+@@ -8370,6 +8396,10 @@ snapshots:
+ 
+   '@types/picomatch@4.0.3': {}
+ 
++  '@types/react@19.3.3':
++    dependencies:
++      csstype: 3.2.4
++
+   '@types/resolve@1.20.2': {}
+ 
+   '@types/sax@1.2.7':
+@@ -9004,6 +9034,8 @@ snapshots:
+     dependencies:
+       css-tree: 2.2.1
+ 
++  csstype@3.2.4: {}
++
+   cytoscape-cose-bilkent@4.1.0(cytoscape@3.34.1):
+     dependencies:
+       cose-base: 1.0.3
+@@ -11091,6 +11123,8 @@ snapshots:
+ 
+   react-is@17.0.2: {}
+ 
++  react@19.3.1: {}
++
+   readdirp@4.1.2: {}
+ 
+   readdirp@5.0.0: {}

@@ -34997,7 +34997,7 @@ async function upsertUserByEmail(email3, db, kv) {
   await db.prepare(
     `INSERT INTO users (id, email, name, created_at)
      VALUES (?, ?, ?, ?)
-     ON CONFLICT(email) DO UPDATE SET name = excluded.name`
+     ON CONFLICT(email) DO NOTHING`
   ).bind(id3, email3, name, now2).run();
   const user = await db.prepare("SELECT id, email, name FROM users WHERE email = ?").bind(email3).first();
   if (!user) throw new Error("Failed to upsert user");
@@ -51439,7 +51439,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.4" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.5" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
@@ -53185,7 +53185,7 @@ app.get("/bootstrap", async (c) => {
   const userId = crypto.randomUUID();
   await c.env.DB.prepare(
     `INSERT INTO users (id, email, name, created_at) VALUES (?, ?, ?, ?)
-     ON CONFLICT(email) DO UPDATE SET name = excluded.name`
+     ON CONFLICT(email) DO NOTHING`
   ).bind(userId, email3, email3.split("@")[0], now2).run();
   const user = await c.env.DB.prepare("SELECT id, email, name FROM users WHERE email = ?").bind(email3).first();
   const wsId = crypto.randomUUID();
