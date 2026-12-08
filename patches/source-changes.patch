@@ -6787,7 +6787,7 @@ index 03b32c5..e0ded42 100644
  					)
  				)}
 diff --git a/apps/web/src/islands/ProjectNav.test.tsx b/apps/web/src/islands/ProjectNav.test.tsx
-index 7cdd13d..ad57bb5 100644
+index 7cdd13d..c327ca0 100644
 --- a/apps/web/src/islands/ProjectNav.test.tsx
 +++ b/apps/web/src/islands/ProjectNav.test.tsx
 @@ -6,7 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6805,7 +6805,65 @@ index 7cdd13d..ad57bb5 100644
  
  function mockFetchProject(project: typeof PROJECT | null) {
  	vi.stubGlobal(
-@@ -74,6 +80,22 @@ describe("ProjectNav", () => {
+@@ -59,11 +65,53 @@ function stubNavMeasurements(containerWidth: number, tabWidth: number) {
+ }
+ 
+ describe("ProjectNav", () => {
+-	it("renders nothing when there is no project in the URL", () => {
++	it("renders an All Projects header with global tab links when no project is in the URL", () => {
+ 		window.history.pushState({}, "", "/issues");
+-		const { container } = render(<ProjectNav />);
+-		// No id/project param → no fetch, component returns null.
+-		expect(container.innerHTML).toBe("");
++		// The global view needs no project resolution at all.
++		const fetchMock = vi.fn().mockRejectedValue(new Error("must not fetch"));
++		vi.stubGlobal("fetch", fetchMock);
++		try {
++			render(<ProjectNav />);
++			expect(screen.getByText("All Projects")).toBeTruthy();
++			expect(fetchMock).not.toHaveBeenCalled();
++			// No project badge in the global view; the heading links to the projects list.
++			expect(screen.getByText("All Projects").closest("a")?.getAttribute("href")).toBe("/");
++			expect(screen.getByRole("link", { name: "Overview" }).getAttribute("href")).toBe("/");
++			expect(screen.getByRole("link", { name: "Issues" }).getAttribute("href")).toBe("/issues");
++			expect(screen.getByRole("link", { name: "Wiki" }).getAttribute("href")).toBe(
++				"/wiki?scope=workspace"
++			);
++			for (const label of ["Sprints", "Epics", "Metrics", "Feedback"]) {
++				expect(screen.getByRole("link", { name: label }).getAttribute("href")).toBe(
++					`/${label.toLowerCase()}`
++				);
++			}
++		} finally {
++			vi.unstubAllGlobals();
++		}
++	});
++
++	it("sets the document title to '<pageLabel> — All Projects' in the unfiltered view", () => {
++		window.history.pushState({}, "", "/issues");
++		render(<ProjectNav pageLabel="Issues" />);
++		expect(screen.getByText("All Projects")).toBeTruthy();
++		expect(document.title).toBe("Issues — All Projects");
++	});
++
++	it("shows All Projects on any global list page with no project param", () => {
++		window.history.pushState({}, "", "/sprints");
++		render(<ProjectNav />);
++		expect(screen.getByText("All Projects")).toBeTruthy();
++		expect(screen.getByRole("link", { name: "Sprints" }).getAttribute("href")).toBe("/sprints");
++	});
++
++	it("still resolves a project on a detail page with no project param", async () => {
++		// /feedback/<sourceId> is a detail page, not a list page: the nav keeps
++		// the old resolution (last-visited / first project) there.
++		window.history.pushState({}, "", "/feedback/src-1");
++		mockFetchProject(PROJECT);
++		render(<ProjectNav />);
++		expect(await screen.findByText("Projektor")).toBeTruthy();
+ 	});
+ 
+ 	it("renders the project name and key badge once the fetch resolves", async () => {
+@@ -74,6 +122,22 @@ describe("ProjectNav", () => {
  		expect(screen.getByText("PROJ")).toBeTruthy();
  	});
  
@@ -6828,7 +6886,7 @@ index 7cdd13d..ad57bb5 100644
  	it("marks the tab matching the current pathname as active", async () => {
  		window.history.pushState({}, "", "/issues?id=p1");
  		mockFetchProject(PROJECT);
-@@ -165,6 +187,25 @@ describe("ProjectNav", () => {
+@@ -165,6 +229,25 @@ describe("ProjectNav", () => {
  		expect(screen.queryByRole("button", { name: /about epic/i })).toBeNull();
  	});
  
@@ -6854,7 +6912,7 @@ index 7cdd13d..ad57bb5 100644
  	it("renders a Feedback tab linking to /feedback?projectId", async () => {
  		vi.stubGlobal(
  			"fetch",
-@@ -182,7 +223,7 @@ describe("ProjectNav", () => {
+@@ -182,7 +265,7 @@ describe("ProjectNav", () => {
  		window.history.pushState({}, "", "/metrics?projectId=p1");
  		render(<ProjectNav workspaceSlug="my-ws" />);
  		const link = (await screen.findByText("Feedback")) as HTMLAnchorElement;
@@ -6863,7 +6921,7 @@ index 7cdd13d..ad57bb5 100644
  	});
  });
  
-@@ -233,7 +274,7 @@ describe("ProjectNav — Priority+ overflow menu", () => {
+@@ -233,7 +316,7 @@ describe("ProjectNav — Priority+ overflow menu", () => {
  		expect(feedbackItem.getAttribute("aria-current")).toBe("page");
  	});
  
@@ -6872,7 +6930,7 @@ index 7cdd13d..ad57bb5 100644
  		window.history.pushState({}, "", "/issues?id=p1");
  		mockFetchProject(PROJECT);
  		stubNavMeasurements(340, 90);
-@@ -245,9 +286,9 @@ describe("ProjectNav — Priority+ overflow menu", () => {
+@@ -245,9 +328,9 @@ describe("ProjectNav — Priority+ overflow menu", () => {
  		expect(menu).toBeTruthy();
  
  		const wikiItem = screen.getByRole("menuitem", { name: "Wiki" });
@@ -6885,7 +6943,7 @@ index 7cdd13d..ad57bb5 100644
  		fireEvent.click(wikiItem);
  		expect(screen.queryByRole("menu")).toBeNull();
 diff --git a/apps/web/src/islands/ProjectNav.tsx b/apps/web/src/islands/ProjectNav.tsx
-index 734d95b..f85a0cf 100644
+index 734d95b..59ed3e7 100644
 --- a/apps/web/src/islands/ProjectNav.tsx
 +++ b/apps/web/src/islands/ProjectNav.tsx
 @@ -1,3 +1,4 @@
@@ -6901,40 +6959,159 @@ index 734d95b..f85a0cf 100644
  
  interface Props {
  	workspaceSlug?: string;
-@@ -190,10 +192,17 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
- 		? `/projects/view/${encodeURIComponent(project.slug)}`
- 		: "/projects/view";
+@@ -21,6 +23,24 @@ const TABS: Array<{ label: string; path: string }> = [
+ 	{ label: "Feedback", path: "/feedback" },
+ ];
+ 
++// Global list pages: landing on one with no project param in the URL is the
++// unfiltered "All Projects" view, not a missing project to backfill from the
++// last-visited or first project. Detail pages (a feedback source, an issue, a
++// wiki page, a project overview) are not list pages, so they keep resolving
++// a project the old way.
++const LIST_PATHS = ["/issues", "/wiki", "/sprints", "/epics", "/metrics", "/feedback"];
++
++// Global href for a tab in the All Projects view. Issues is the unfiltered
++// list, Wiki is the workspace-wide wiki (?scope=workspace), Overview is the
++// projects list. Sprints, Epics, Metrics and Feedback have no workspace-wide
++// view — their pages resolve a project on their own — so they link bare
++// instead of silently scoping to whatever project was open last.
++function globalTabHref(path: string): string {
++	if (path === "/projects/view") return "/";
++	if (path === "/wiki") return "/wiki?scope=workspace";
++	return path;
++}
++
+ const KEY_BADGE_CLASS =
+ 	"font-mono text-[0.72rem] font-medium px-[0.4rem] py-[0.1rem] rounded-[3px] bg-surface border border-border" +
+ 	" text-text-muted";
+@@ -103,9 +123,21 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 					);
+ 				})();
+ 
++	const pathname =
++		typeof window === "undefined" ? "" : window.location.pathname.replace(/\/+$/, "") || "/";
++	// No project param on a global list page = the All Projects view. The
++	// store's sticky last-project (or first project) must not leak into it.
++	const isAllProjects = !hint && LIST_PATHS.includes(pathname);
++
+ 	const matchesHint = (p: ProjectSummary, h: string) => p.id === h || p.key === h || p.slug === h;
+ 
+ 	useEffect(() => {
++		if (isAllProjects) {
++			// Nothing to resolve — and deliberately no fetch: the header and
++			// tabs are the global ones.
++			if (pageLabel) document.title = `${pageLabel} — All Projects`;
++			return;
++		}
+ 		let cancelled = false;
+ 		ensureProjectResolved(workspaceSlug, hint || null, matchesHint).then(() => {
+ 			if (!cancelled && pageLabel && currentProject.value) {
+@@ -115,13 +147,15 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 		return () => {
+ 			cancelled = true;
+ 		};
+-	}, [workspaceSlug, hint, pageLabel]);
++	}, [workspaceSlug, hint, pageLabel, isAllProjects]);
+ 
+ 	const project = currentProject.value;
+ 	const error = projectError.value;
++	// "all" once the mode is known; null while a scoped project is still resolving.
++	const navKey = isAllProjects ? "all" : project ? project.id : null;
+ 
+ 	useLayoutEffect(() => {
+-		if (!project) return;
++		if (!navKey) return;
+ 		if (tabRefs.current.length !== TABS.length) return;
+ 		// Only measure while every tab is rendered (none collapsed into the "More" menu yet) -
+ 		// collapsed tabs' refs go null, which would otherwise read as 0-width and make
+@@ -134,12 +168,12 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 	});
+ 
+ 	useEffect(() => {
+-		if (!project || typeof document === "undefined" || !document.fonts?.ready) return;
++		if (!navKey || typeof document === "undefined" || !document.fonts?.ready) return;
+ 		document.fonts.ready.then(() => {
+ 			if (tabRefs.current.length !== TABS.length) return;
+ 			setTabWidths(tabRefs.current.map((el) => el?.offsetWidth ?? 0));
+ 		});
+-	}, [project]);
++	}, [navKey]);
+ 
+ 	useLayoutEffect(() => {
+ 		const el = containerRef.current;
+@@ -152,7 +186,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 		});
+ 		observer.observe(el);
+ 		return () => observer.disconnect();
+-	}, [project]);
++	}, [navKey]);
+ 
+ 	useEffect(() => {
+ 		if (!moreOpen) return;
+@@ -178,7 +212,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 		return computeVisibleCount(containerWidth, tabWidths, MORE_TRIGGER_RESERVE_PX, TAB_GAP_PX);
+ 	}, [tabWidths, containerWidth]);
+ 
+-	if (!project) {
++	if (!isAllProjects && !project) {
+ 		return error ? (
+ 			<p role="alert" class="text-danger-text px-3 py-2 text-sm">
+ 				{error}
+@@ -186,14 +220,29 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 		) : null;
+ 	}
+ 
+-	const overviewHref = project.slug
+-		? `/projects/view/${encodeURIComponent(project.slug)}`
+-		: "/projects/view";
++	const overviewHref = isAllProjects
++		? "/"
++		: project?.slug
++			? `/projects/view/${encodeURIComponent(project.slug)}`
++			: "/projects/view";
  
 -	const tabs = TABS.map((t) => ({
 -		...t,
 -		href: t.path === "/projects/view" ? overviewHref : t.path,
 -	}));
-+	// Every tab carries the current project, so a project's tab shows that
-+	// project's content instead of the workspace-wide list. Issues filters by
-+	// project key (`?project=KEY`, read by useIssueFilters); the other pages
-+	// resolve the current project from `?projectId=` (readUrlProjectId), so
-+	// they take the project id. Overview is already scoped by its slug path.
-+	const tabs = TABS.map((t) => {
-+		if (t.path === "/projects/view") return { ...t, href: overviewHref };
-+		if (t.path === "/issues")
-+			return { ...t, href: `/issues?project=${encodeURIComponent(project.key)}` };
-+		return { ...t, href: `${t.path}?projectId=${encodeURIComponent(project.id)}` };
-+	});
++	// Scoped view: every tab carries the current project, so a project's tab
++	// shows that project's content instead of the workspace-wide list. Issues
++	// filters by project key (`?project=KEY`, read by useIssueFilters); the
++	// other pages resolve the current project from `?projectId=`
++	// (readUrlProjectId), so they take the project id. Overview is already
++	// scoped by its slug path.
++	const scopedTabs = project
++		? TABS.map((t) => {
++				if (t.path === "/projects/view") return { ...t, href: overviewHref };
++				if (t.path === "/issues")
++					return { ...t, href: `/issues?project=${encodeURIComponent(project.key)}` };
++				return { ...t, href: `${t.path}?projectId=${encodeURIComponent(project.id)}` };
++			})
++		: null;
++	const tabs = isAllProjects
++		? TABS.map((t) => ({ ...t, href: globalTabHref(t.path) }))
++		: (scopedTabs ?? TABS.map((t) => ({ ...t, href: globalTabHref(t.path) })));
  
  	const visibleTabs = tabs.slice(0, visibleCount);
  	const overflowTabs = tabs.slice(visibleCount);
-@@ -208,7 +217,9 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
- 						{project.name}
+@@ -205,10 +254,14 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 			<div class="flex items-center gap-2 px-6 pt-3 pb-[0.375rem] max-sm:px-3 max-sm:pt-1.5 max-sm:pb-1">
+ 				<a href={overviewHref} class="no-underline">
+ 					<h2 class="m-0 text-[0.9375rem] max-sm:text-[0.8125rem] font-semibold text-text-base">
+-						{project.name}
++						{isAllProjects ? "All Projects" : project?.name}
  					</h2>
  				</a>
 -				<span class={KEY_BADGE_CLASS}>{project.key}</span>
-+				<span class={KEY_BADGE_CLASS} style={projectBadgeStyle(project.color)}>
-+					{project.key}
-+				</span>
++				{!isAllProjects && project && (
++					<span class={KEY_BADGE_CLASS} style={projectBadgeStyle(project.color)}>
++						{project.key}
++					</span>
++				)}
  			</div>
  			<nav
  				ref={containerRef}
-@@ -247,7 +258,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -247,7 +300,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  							aria-current={activeInOverflow ? "true" : undefined}
  							onClick={() => setMoreOpen((open) => !open)}
  						>

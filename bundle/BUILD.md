@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.6)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.7)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -124,6 +124,22 @@ carries local changes that are not in any upstream release:
   featured card (`StatTile tone="dark"` / `DistributionTiles featured`);
   the sprint velocity bars use the striped track (`.bar-striped`); the
   active-sprint notice is the yellow note card (`.note-card`).
+- All Projects header no longer leaks the last project (custom.7, Kavinda's
+  report Dec 7 evening): on a global list page with no project param in the
+  URL (`/issues`, `/wiki`, `/sprints`, `/epics`, `/metrics`, `/feedback`),
+  `ProjectNav` now renders an "All Projects" header (no project badge, links
+  to the projects list) and unscoped tabs — Overview `/`, Issues `/issues`,
+  Wiki `/wiki?scope=workspace` (the workspace-wide wiki), Sprints `/sprints`,
+  Epics `/epics`, Metrics `/metrics`, Feedback `/feedback` — instead of
+  backfilling the header/tabs from the last-visited or first project (Atlas)
+  via the shared store's `matchProjectId` fallback. Detail pages (a feedback
+  source, an issue, a wiki page, a project overview) keep the old resolution.
+  Scoped pages are unchanged: with a project param the header and tabs stay
+  scoped to that project exactly as before. Caveat, by design: Sprints,
+  Epics, Metrics and Feedback have no workspace-wide view — their pages
+  resolve a project on their own — so their bare tab links land on pages
+  that still show one project's content; only Issues and Wiki are genuinely
+  global in the All Projects view.
 
 ## How it was produced
 
@@ -135,7 +151,7 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.6
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.7
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
@@ -145,6 +161,19 @@ three were copied here verbatim. (`pnpm` 10.18.0 is at
 build with `PATH="$HOME/workspace/tools/pnpm/node_modules/.bin:$PATH"` and
 `npm_config_manage_package_manager_versions=false`.)
 
+- Tests at build time (custom.7): web 94 files, 1128 tests — first full
+  run 1127 passed with 1 failure in `utils/markdown.test.ts` ("serialises
+  overlapping renders", a 5 ms timing race in the mermaid serialisation
+  test, untouched by this change); the file passes standalone 37/37 and a
+  full re-run is green. API 134 files, 2416 tests, all passed (exit 0),
+  twice (coverage run + plain run). `pnpm lint` (biome) green across 565
+  files. Production build green; `bundle-budget` green with no update
+  (initial 196.59 KiB gzip, +0.69 KiB from the ProjectNav change; lazy
+  1090.40 KiB, worker 411.18 KiB, unchanged). `astro check` still cannot
+  run on this VM (OOM, see the custom.6 note); bare `tsc --noEmit` on the
+  web tsconfig again reports only the 13 pre-existing `packages/types`
+  errors and zero errors in web source. `gen:docs` not run — this change
+  touches no operations, schemas or docs.
 - Web tests at build time: 94 files, 1125 tests, all passed (exit 0).
   The first run after the rename showed 12 failing tests in 5 files
   (brand/share-view/Base/WikiPage fixtures still asserting the old
