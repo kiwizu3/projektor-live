@@ -6586,7 +6586,7 @@ index f7a6752..9d39d7a 100644
  			{open && popoverPos && (
  				<Popover
 diff --git a/apps/web/src/islands/IssueDetail.test.tsx b/apps/web/src/islands/IssueDetail.test.tsx
-index d5fc0ee..a81082e 100644
+index d5fc0ee..c77e73e 100644
 --- a/apps/web/src/islands/IssueDetail.test.tsx
 +++ b/apps/web/src/islands/IssueDetail.test.tsx
 @@ -1,6 +1,6 @@
@@ -6597,7 +6597,7 @@ index d5fc0ee..a81082e 100644
  import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  import IssueDetail from "./IssueDetail";
  
-@@ -836,3 +836,195 @@ describe("epic children", () => {
+@@ -836,3 +836,275 @@ describe("epic children", () => {
  		expect((await screen.findAllByText("Paged child 2")).length).toBeGreaterThan(0);
  	});
  });
@@ -6793,8 +6793,88 @@ index d5fc0ee..a81082e 100644
 +		expect(screen.queryByRole("combobox", { name: "Change sprint" })).toBeNull();
 +	});
 +});
++
++// ─── Back button target ──────────────────────────────────────────────────────
++// The "← Issues" breadcrumb goes back to the list the issue was opened from
++// (the referrer). Regression: the old check required a query string on the
++// referrer, so the bare All Projects list (/issues, no query) was rejected
++// and the link fell back to the issue's own project list — opening a
++// Vodafone issue from All Projects and going back landed on the Vodafone
++// project instead of All Projects.
++
++describe("IssueDetail — back button target", () => {
++	// A Vodafone issue, mirroring the reported case: opened from All
++	// Projects, back must return to All Projects, never to Vodafone.
++	const VODAFONE_ISSUE = {
++		...PLAIN_ISSUE_DATA,
++		project_key: "VODAFONE",
++		project_name: "Vodafone",
++	};
++
++	function setReferrer(value: string) {
++		Object.defineProperty(document, "referrer", { value, configurable: true });
++	}
++
++	afterEach(() => {
++		// Remove the own property so the prototype getter (empty referrer) applies again.
++		delete (document as unknown as Record<string, unknown>).referrer;
++	});
++
++	function backLinkHref() {
++		const link = screen.getByRole("link", { name: "Issues" });
++		return link.getAttribute("href");
++	}
++
++	it("goes back to the All Projects list when opened from the bare /issues referrer", async () => {
++		setReferrer(`${window.location.origin}/issues`);
++		setupFetch(VODAFONE_ISSUE);
++		render(<IssueDetail issueId="plain-1" />);
++		await screen.findByText("Plain Task");
++		await waitFor(() => expect(backLinkHref()).toBe("/issues"));
++	});
++
++	it("keeps the scoped list when opened from /issues?project=…", async () => {
++		setReferrer(`${window.location.origin}/issues?project=ATLAS`);
++		setupFetch(VODAFONE_ISSUE);
++		render(<IssueDetail issueId="plain-1" />);
++		await screen.findByText("Plain Task");
++		await waitFor(() => expect(backLinkHref()).toBe("/issues?project=ATLAS"));
++	});
++
++	it("falls back to the issue's own project list with no referrer", async () => {
++		setupFetch(VODAFONE_ISSUE);
++		render(<IssueDetail issueId="plain-1" />);
++		await screen.findByText("Plain Task");
++		await waitFor(() => expect(backLinkHref()).toBe("/issues?project=VODAFONE"));
++	});
++
++	it("ignores a detail-page referrer (/issues/view) instead of linking back to another issue", async () => {
++		setReferrer(`${window.location.origin}/issues/view?id=other-1`);
++		setupFetch(VODAFONE_ISSUE);
++		render(<IssueDetail issueId="plain-1" />);
++		await screen.findByText("Plain Task");
++		await waitFor(() => expect(backLinkHref()).toBe("/issues?project=VODAFONE"));
++	});
++
++	it("ignores a cross-origin referrer", async () => {
++		setReferrer("https://example.com/issues");
++		setupFetch(VODAFONE_ISSUE);
++		render(<IssueDetail issueId="plain-1" />);
++		await screen.findByText("Plain Task");
++		await waitFor(() => expect(backLinkHref()).toBe("/issues?project=VODAFONE"));
++	});
++
++	it("goes back to the bare /epics list when an epic was opened from there", async () => {
++		setReferrer(`${window.location.origin}/epics`);
++		setupFetch(EPIC_DATA);
++		render(<IssueDetail issueId="epic-1" />);
++		await screen.findByText("Big Epic");
++		const link = screen.getByRole("link", { name: "Epics" });
++		await waitFor(() => expect(link.getAttribute("href")).toBe("/epics"));
++	});
++});
 diff --git a/apps/web/src/islands/IssueDetail.tsx b/apps/web/src/islands/IssueDetail.tsx
-index 9944387..94f2a8f 100644
+index 9944387..07f70c4 100644
 --- a/apps/web/src/islands/IssueDetail.tsx
 +++ b/apps/web/src/islands/IssueDetail.tsx
 @@ -1,3 +1,4 @@
@@ -6818,7 +6898,47 @@ index 9944387..94f2a8f 100644
  	TaskStatus,
  	TaskType,
  } from "./issue-detail-helpers";
-@@ -133,6 +136,40 @@ function useBackHref() {
+@@ -114,6 +117,26 @@ async function loadIssue(ref: string, workspaceSlug: string | undefined): Promis
+ 	return apiFetch<IssueData>(`/api/issues/${ref}`, { workspaceSlug });
+ }
+ 
++/**
++ * Where the "back to list" breadcrumb (and the post-delete redirect) goes.
++ * The list the issue was opened from is the referrer — but only a
++ * same-origin *list* page counts. Two traps the old check fell into:
++ *
++ * - It required a query string, so the bare All Projects list (/issues,
++ *   no query) was rejected as a referrer. The breadcrumb then fell back to
++ *   the issue's own project list (/issues?project=VODAFONE for a Vodafone
++ *   issue) — so opening an issue from All Projects and going back landed
++ *   on that project instead of All Projects. Scoped lists carry
++ *   ?project=…, so they worked, which is why the wrong destination only
++ *   showed up sometimes.
++ * - /issues/view is the issue detail route itself, not a list: a referrer
++ *   there means the user came from another issue, not from a list, so it
++ *   must not be treated as a "came from" list either.
++ *
++ * With no usable referrer (direct entry, suppressed referrer) the caller
++ * falls back to the issue's own project list — the only target the issue
++ * itself determines. That fallback never consults last-visited state.
++ */
+ function useBackHref() {
+ 	const [backHref, setBackHref] = useState<string | null>(null);
+ 
+@@ -122,8 +145,10 @@ function useBackHref() {
+ 			const ref = document.referrer;
+ 			if (!ref) return;
+ 			const url = new URL(ref);
+-			if ((url.pathname.startsWith("/issues") || url.pathname.startsWith("/epics")) && url.search) {
+-				setBackHref(url.pathname + url.search);
++			if (url.origin !== window.location.origin) return;
++			const path = url.pathname.replace(/\/+$/, "") || "/";
++			if (path === "/issues" || path === "/epics") {
++				setBackHref(path + url.search);
+ 			}
+ 		} catch {
+ 			// ignore — invalid referrer
+@@ -133,6 +158,40 @@ function useBackHref() {
  	return backHref;
  }
  
@@ -6859,7 +6979,7 @@ index 9944387..94f2a8f 100644
  function useIssueLinks(readKey: string, workspaceSlug: string | undefined) {
  	const [links, setLinks] = useState<IssueLink[]>([]);
  	const [fetchingLinks, setFetchingLinks] = useState(false);
-@@ -379,6 +416,7 @@ function useIssueMutations(
+@@ -379,6 +438,7 @@ function useIssueMutations(
  	const [updatingStatus, setUpdatingStatus] = useState(false);
  	const [updatingPriority, setUpdatingPriority] = useState(false);
  	const [updatingAssignee, setUpdatingAssignee] = useState(false);
@@ -6867,7 +6987,7 @@ index 9944387..94f2a8f 100644
  	const [updatingType, setUpdatingType] = useState(false);
  	const [typeChangeError, setTypeChangeError] = useState<string | null>(null);
  
-@@ -466,16 +504,20 @@ function useIssueMutations(
+@@ -466,16 +526,20 @@ function useIssueMutations(
  		}
  	}
  
@@ -6892,7 +7012,7 @@ index 9944387..94f2a8f 100644
  					}
  				: prev
  		);
-@@ -485,7 +527,7 @@ function useIssueMutations(
+@@ -485,7 +549,7 @@ function useIssueMutations(
  			await apiFetch(`/api/issues/${issueId}`, {
  				workspaceSlug,
  				method: "PATCH",
@@ -6901,7 +7021,7 @@ index 9944387..94f2a8f 100644
  			});
  		} catch {
  			await fetchIssue();
-@@ -494,15 +536,36 @@ function useIssueMutations(
+@@ -494,15 +558,36 @@ function useIssueMutations(
  		}
  	}
  
@@ -6939,7 +7059,7 @@ index 9944387..94f2a8f 100644
  		changeType,
  	};
  }
-@@ -511,15 +574,18 @@ function IssueBreadcrumb({ issue, backHref }: { issue: IssueData; backHref: stri
+@@ -511,15 +596,18 @@ function IssueBreadcrumb({ issue, backHref }: { issue: IssueData; backHref: stri
  	return (
  		<nav class="text-sm text-text-muted mb-5">
  			{issue.type_key === "epic" ? (
@@ -6962,7 +7082,7 @@ index 9944387..94f2a8f 100644
  				</a>
  			)}
  		</nav>
-@@ -548,14 +614,17 @@ function IssueDetailView(
+@@ -548,14 +636,17 @@ function IssueDetailView(
  		statuses: TaskStatus[];
  		taskTypes: TaskType[];
  		members: Member[];
@@ -6981,7 +7101,7 @@ index 9944387..94f2a8f 100644
  		changeType: (typeId: string) => void;
  		fetchIssue: () => Promise<void>;
  	}>
-@@ -572,7 +641,9 @@ function IssueDetailView(
+@@ -572,7 +663,9 @@ function IssueDetailView(
  					class="mb-4 px-[0.875rem] py-2 bg-warning-bg border border-warning-border
  						rounded-md text-sm text-text-base flex items-center gap-2"
  				>
@@ -6992,7 +7112,7 @@ index 9944387..94f2a8f 100644
  					<span>
  						Blocked by {props.blockedByLinks.length} issue
  						{props.blockedByLinks.length > 1 ? "s" : ""}
-@@ -585,6 +656,12 @@ function IssueDetailView(
+@@ -585,6 +678,12 @@ function IssueDetailView(
  				<div class="flex items-center gap-2 mb-3 flex-wrap">
  					<RefChip issueRef={props.issueRef} copyUrl={props.copyUrl} />
  					<ShareButton issueId={issueId} workspaceSlug={workspaceSlug} />
@@ -7005,7 +7125,7 @@ index 9944387..94f2a8f 100644
  					{issue.type_name && (
  						<span
  							class="inline-flex items-center px-2 py-[0.125rem] rounded bg-surface border
-@@ -618,14 +695,17 @@ function IssueDetailView(
+@@ -618,14 +717,17 @@ function IssueDetailView(
  						statuses={props.statuses}
  						taskTypes={props.taskTypes}
  						members={props.members}
@@ -7024,7 +7144,7 @@ index 9944387..94f2a8f 100644
  						changeType={props.changeType}
  						fetchIssue={props.fetchIssue}
  					/>
-@@ -710,15 +790,19 @@ export default function IssueDetail({
+@@ -710,15 +812,19 @@ export default function IssueDetail({
  
  	const { parentEpic, childIssues } = useEpicRelations(issue, workspaceSlug);
  
@@ -7045,7 +7165,7 @@ index 9944387..94f2a8f 100644
  		changeType,
  	} = useIssueMutations({
  		issue,
-@@ -782,14 +866,17 @@ export default function IssueDetail({
+@@ -782,14 +888,17 @@ export default function IssueDetail({
  			statuses={statuses}
  			taskTypes={taskTypes}
  			members={members}

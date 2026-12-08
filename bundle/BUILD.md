@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.9)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.10)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -183,6 +183,29 @@ carries local changes that are not in any upstream release:
   `board-utils.test.ts` (grouping + within-project Created + direction
   flip + board-column contiguity + default sort unchanged + name/key
   fallback).
+- Issue detail back button no longer lands on the wrong project
+  (custom.10, Kavinda's report Dec 7 night): `useBackHref` in
+  `IssueDetail.tsx` used to require a query string on the referrer, so the
+  bare All Projects list (`/issues`, no query) was rejected as a referrer
+  and the "← Issues" breadcrumb fell back to the issue's own project list
+  (`/issues?project=VODAFONE` for a Vodafone issue) — opening an issue
+  from All Projects and going back landed on that project instead of All
+  Projects, while scoped lists (which carry `?project=…`) worked, so it
+  only showed up sometimes. The referrer is now accepted when it is a
+  same-origin list page (`/issues` or `/epics`, with or without a query);
+  `/issues/view` (the detail route itself) and cross-origin referrers are
+  not list referrers and fall through to the issue's own project list —
+  the only target the issue itself determines, never last-visited state.
+  The post-delete redirect shares the same `backHref`, so it is fixed by
+  the same change. Pinned by 6 new tests in `IssueDetail.test.tsx`
+  (bare All Projects referrer, scoped referrer, no referrer, detail-page
+  referrer, cross-origin referrer, bare `/epics` referrer); the bare
+  All Projects test was verified to fail on the old code. Known adjacent
+  item, deliberately not changed here: on an issue detail page the
+  `ProjectNav` header still resolves via the sticky last-visited project
+  (existing test asserts that detail-page behaviour), so the header may
+  still name the last-visited project even though Back now goes to the
+  right list.
 
 ## How it was produced
 
@@ -194,7 +217,7 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.9
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.10
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
@@ -233,6 +256,18 @@ build with `PATH="$HOME/workspace/tools/pnpm/node_modules/.bin:$PATH"` and
   web tsconfig again reports only the 13 pre-existing `packages/types`
   errors and zero errors in web source. `gen:docs` not run — no
   operations, schemas, or docs touched.
+- Tests at build time (custom.10): web 94 files, 1149 tests, all passed
+  (exit 0) — first full run green, including the 6 new back-button-target
+  tests in `IssueDetail.test.tsx`; the bare-All-Projects-referrer test
+  was verified to fail on the old `useBackHref`. API 134 files, 2423
+  tests, all passed (exit 0; no API files changed). `pnpm lint` (biome)
+  green across 565 files (one pre-existing info, not from this change).
+  Production build green; `bundle-budget` green with no update (initial
+  197.96 KiB gzip, +0.01 KiB; lazy 1090.40 KiB, worker 412.08 KiB).
+  `astro check` still cannot run on this VM (OOM, see the custom.6 note);
+  bare `tsc --noEmit` on the web tsconfig again reports only the 13
+  pre-existing `packages/types` errors and zero errors in web source.
+  `gen:docs` not run — no operations, schemas, or docs touched.
 - Web tests at build time: 94 files, 1125 tests, all passed (exit 0).
   The first run after the rename showed 12 failing tests in 5 files
   (brand/share-view/Base/WikiPage fixtures still asserting the old
