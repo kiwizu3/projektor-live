@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.8)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.9)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -166,6 +166,23 @@ carries local changes that are not in any upstream release:
   flow metrics; project labels/totals/last-seen + admin gate for feedback
   sources; cross-project + member-visibility for sprints) and by
   global/scoped web tests on all four islands.
+- Sort by project (custom.9, Kavinda's request Dec 7 evening): the issues
+  Sort menu gains a "Project" option (right after Created). `sortIssues`
+  treats it as a composite sort: project order is always A–Z by project
+  name (falling back to the project key, then ""), so one project's tasks
+  sit together, and the direction toggle only flips the Created order
+  inside each project (default desc = newest first, matching the Created
+  default) — flipping the project order with the toggle would scatter the
+  groups Z–A. Because the list and the board both render the same
+  client-sorted array (board columns filter it, preserving order), the one
+  comparator covers both: list rows group by project, and board cards sit
+  together inside each status column (columns stay status-based). The
+  option stays available in a single-project view, where it is a harmless
+  no-op (all rows share one project, so the order falls through to
+  Created). Pinned by `sortIssues — project` tests in
+  `board-utils.test.ts` (grouping + within-project Created + direction
+  flip + board-column contiguity + default sort unchanged + name/key
+  fallback).
 
 ## How it was produced
 
@@ -177,7 +194,7 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.8
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.9
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
@@ -205,6 +222,17 @@ build with `PATH="$HOME/workspace/tools/pnpm/node_modules/.bin:$PATH"` and
   errors and zero errors in web source. `gen:docs` run, idempotent on
   re-run (new `get_workspace_flow_metrics`, `list_workspace_feedback_sources`
   and workspace `list_sprints` ops in the catalog/OpenAPI).
+- Tests at build time (custom.9): web 94 files, 1143 tests, all passed
+  (exit 0) — first full run green, including the 6 new `sortIssues —
+  project` tests. API 134 files, 2423 tests, all passed (exit 0). `pnpm
+  lint` (biome) green across 565 files (one `biome check --write` format
+  fix in the new test block). Production build green; `bundle-budget`
+  green with no update (initial 197.95 KiB gzip, +0.07 KiB from the sort
+  option; lazy 1090.40 KiB, worker 412.08 KiB). `astro check` still cannot
+  run on this VM (OOM, see the custom.6 note); bare `tsc --noEmit` on the
+  web tsconfig again reports only the 13 pre-existing `packages/types`
+  errors and zero errors in web source. `gen:docs` not run — no
+  operations, schemas, or docs touched.
 - Web tests at build time: 94 files, 1125 tests, all passed (exit 0).
   The first run after the rename showed 12 failing tests in 5 files
   (brand/share-view/Base/WikiPage fixtures still asserting the old

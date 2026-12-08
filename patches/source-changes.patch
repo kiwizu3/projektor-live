@@ -10392,7 +10392,7 @@ index b7772a8..a28b4f2 100644
  		</div>
  	);
 diff --git a/apps/web/src/islands/board-utils.test.ts b/apps/web/src/islands/board-utils.test.ts
-index 1e1d4f7..2a3f130 100644
+index 1e1d4f7..20f6401 100644
 --- a/apps/web/src/islands/board-utils.test.ts
 +++ b/apps/web/src/islands/board-utils.test.ts
 @@ -1,6 +1,8 @@
@@ -10404,15 +10404,17 @@ index 1e1d4f7..2a3f130 100644
  	BOARD_COLUMNS,
  	CATEGORY_COLORS,
  	categoryColor,
-@@ -9,6 +11,7 @@ import {
+@@ -9,6 +11,9 @@ import {
  	getDropStatusForColumn,
  	getFirstStatusForCategory,
  	type Issue,
 +	issueAssignees,
++	projectSortName,
++	sortIssues,
  	type TaskStatus,
  } from "./board-utils";
  
-@@ -304,3 +307,49 @@ describe("getBacklogIssues", () => {
+@@ -304,3 +309,164 @@ describe("getBacklogIssues", () => {
  		expect(getBacklogIssues([])).toEqual([]);
  	});
  });
@@ -10462,8 +10464,123 @@ index 1e1d4f7..2a3f130 100644
 +		expect(assigneeNames(three)).toBe("Ana, Ben, u3");
 +	});
 +});
++
++// ─── sortIssues — project (Dec 2026: "Sort: Project" in All Projects) ───────
++
++describe("sortIssues — project", () => {
++	const mixed: Issue[] = [
++		makeIssue({ id: "n2", project_key: "NERO", project_name: "Nero Squads Game", created_at: 200 }),
++		makeIssue({ id: "a1", project_key: "ATLAS", project_name: "Atlas - STK", created_at: 100 }),
++		makeIssue({ id: "n1", project_key: "NERO", project_name: "Nero Squads Game", created_at: 300 }),
++		makeIssue({ id: "a2", project_key: "ATLAS", project_name: "Atlas - STK", created_at: 400 }),
++		makeIssue({ id: "l1", project_key: "LBFIN", project_name: "LB finance", created_at: 500 }),
++	];
++
++	it("groups one project's issues together, projects A–Z by name", () => {
++		expect(sortIssues(mixed, "project", "desc").map((i) => i.id)).toEqual([
++			"a2",
++			"a1",
++			"l1",
++			"n1",
++			"n2",
++		]);
++	});
++
++	it("orders by Created (newest first) inside each project under the default desc", () => {
++		const sorted = sortIssues(mixed, "project", "desc");
++		expect(sorted.filter((i) => i.project_key === "ATLAS").map((i) => i.id)).toEqual(["a2", "a1"]);
++		expect(sorted.filter((i) => i.project_key === "NERO").map((i) => i.id)).toEqual(["n1", "n2"]);
++	});
++
++	it("keeps the project order A–Z when the direction flips, only Created flips", () => {
++		expect(sortIssues(mixed, "project", "asc").map((i) => i.id)).toEqual([
++			"a1",
++			"a2",
++			"l1",
++			"n2",
++			"n1",
++		]);
++	});
++
++	it("keeps one project's cards together inside each board column", () => {
++		const issues: Issue[] = [
++			makeIssue({
++				id: "n-todo",
++				project_key: "NERO",
++				project_name: "Nero Squads Game",
++				status_category: "todo",
++				status_key: "todo",
++				created_at: 100,
++			}),
++			makeIssue({
++				id: "a-todo",
++				project_key: "ATLAS",
++				project_name: "Atlas - STK",
++				status_category: "todo",
++				status_key: "todo",
++				created_at: 200,
++			}),
++			makeIssue({
++				id: "n-ip",
++				project_key: "NERO",
++				project_name: "Nero Squads Game",
++				status_category: "in_progress",
++				status_key: "in_progress",
++				created_at: 300,
++			}),
++			makeIssue({
++				id: "a-ip",
++				project_key: "ATLAS",
++				project_name: "Atlas - STK",
++				status_category: "in_progress",
++				status_key: "in_progress",
++				created_at: 400,
++			}),
++			makeIssue({
++				id: "a-ip2",
++				project_key: "ATLAS",
++				project_name: "Atlas - STK",
++				status_category: "in_progress",
++				status_key: "in_progress",
++				created_at: 500,
++			}),
++		];
++		const sorted = sortIssues(issues, "project", "desc");
++		expect(getBoardColumnIssues(sorted, "todo", []).map((i) => i.id)).toEqual(["a-todo", "n-todo"]);
++		expect(getBoardColumnIssues(sorted, "in_progress", []).map((i) => i.id)).toEqual([
++			"a-ip2",
++			"a-ip",
++			"n-ip",
++		]);
++	});
++
++	it("leaves the default Created sort unchanged", () => {
++		expect(sortIssues(mixed, "created_at", "desc").map((i) => i.id)).toEqual([
++			"l1",
++			"a2",
++			"n1",
++			"n2",
++			"a1",
++		]);
++	});
++
++	it("falls back to the project key when the name is missing, and '' sorts first", () => {
++		expect(projectSortName(makeIssue({ project_name: null, project_key: "ATLAS" }))).toBe("ATLAS");
++		expect(projectSortName(makeIssue({ project_name: null, project_key: null }))).toBe("");
++		const issues = [
++			makeIssue({ id: "named", project_key: "ZZZ", project_name: "Zulu", created_at: 1 }),
++			makeIssue({ id: "keyed", project_key: "AAA", project_name: null, created_at: 2 }),
++			makeIssue({ id: "blank", project_key: null, project_name: null, created_at: 3 }),
++		];
++		expect(sortIssues(issues, "project", "desc").map((i) => i.id)).toEqual([
++			"blank",
++			"keyed",
++			"named",
++		]);
++	});
++});
 diff --git a/apps/web/src/islands/board-utils.ts b/apps/web/src/islands/board-utils.ts
-index bc228d6..0ead64d 100644
+index bc228d6..d1e2346 100644
 --- a/apps/web/src/islands/board-utils.ts
 +++ b/apps/web/src/islands/board-utils.ts
 @@ -29,6 +29,9 @@ export interface Issue {
@@ -10476,7 +10593,17 @@ index bc228d6..0ead64d 100644
  	parent_id: string | null;
  	project_id?: string | null;
  	project_key: string | null;
-@@ -95,6 +98,38 @@ export function assigneeInitials(name: string): string {
+@@ -52,7 +55,8 @@ export type SortKey =
+ 	| "status"
+ 	| "assignee"
+ 	| "created_at"
+-	| "title";
++	| "title"
++	| "project";
+ 
+ const PRIORITY_ORDER: Record<string, number> = {
+ 	urgent: 0,
+@@ -95,6 +99,38 @@ export function assigneeInitials(name: string): string {
  	return name.slice(0, 2).toUpperCase();
  }
  
@@ -10515,6 +10642,46 @@ index bc228d6..0ead64d 100644
  /**
   * Returns the best drop-target status ID for a given board column category.
   * For 'todo': prefers the first non-backlog status; falls back to any todo status.
+@@ -173,7 +209,7 @@ function statusSortOrder(issue: Issue): number {
+ 	return STATUS_CATEGORY_ORDER[issue.status_category ?? ""] ?? 99;
+ }
+ 
+-const SORT_COMPARATORS: Record<SortKey, (a: Issue, b: Issue) => number> = {
++const SORT_COMPARATORS: Record<Exclude<SortKey, "project">, (a: Issue, b: Issue) => number> = {
+ 	number: (a, b) => a.number - b.number,
+ 	priority: (a, b) => (PRIORITY_ORDER[a.priority] ?? 99) - (PRIORITY_ORDER[b.priority] ?? 99),
+ 	updated: (a, b) => a.updated_at - b.updated_at,
+@@ -183,12 +219,30 @@ const SORT_COMPARATORS: Record<SortKey, (a: Issue, b: Issue) => number> = {
+ 	status: (a, b) => statusSortOrder(a) - statusSortOrder(b),
+ };
+ 
++/** Sort label for an issue's project: name, falling back to key, then "". */
++export function projectSortName(issue: Issue): string {
++	return issue.project_name ?? issue.project_key ?? "";
++}
++
+ /** Sorts a copy of an issue list by the given SortKey. */
+ export function sortIssues(
+ 	issues: readonly Issue[],
+ 	sortBy: SortKey,
+ 	sortDir: "asc" | "desc"
+ ): Issue[] {
++	// "project" is a composite sort, not a plain column: the project order is
++	// always A–Z (so one project's tasks sit together in a stable order) and
++	// the direction toggle only flips the Created order inside each project
++	// (default desc = newest first, matching the Created default). Flipping
++	// the project order with the toggle would scatter the groups Z–A.
++	if (sortBy === "project") {
++		return [...issues].sort((a, b) => {
++			const byProject = projectSortName(a).localeCompare(projectSortName(b));
++			if (byProject !== 0) return byProject;
++			const byCreated = a.created_at - b.created_at;
++			return sortDir === "asc" ? byCreated : -byCreated;
++		});
++	}
+ 	const compare = SORT_COMPARATORS[sortBy];
+ 	return [...issues].sort((a, b) => {
+ 		const diff = compare ? compare(a, b) : 0;
 diff --git a/apps/web/src/islands/issue-detail-helpers.ts b/apps/web/src/islands/issue-detail-helpers.ts
 index 48f4308..1dfa69a 100644
 --- a/apps/web/src/islands/issue-detail-helpers.ts
@@ -11758,7 +11925,7 @@ index 600a8ae..aaa3b6b 100644
  			</div>
  			{sprintDetail.goal && <p class="mt-1 text-sm text-text-muted m-0">{sprintDetail.goal}</p>}
 diff --git a/apps/web/src/islands/issue-list/Toolbar.tsx b/apps/web/src/islands/issue-list/Toolbar.tsx
-index 9d1e829..4b561a5 100644
+index 9d1e829..58c90c9 100644
 --- a/apps/web/src/islands/issue-list/Toolbar.tsx
 +++ b/apps/web/src/islands/issue-list/Toolbar.tsx
 @@ -1,3 +1,4 @@
@@ -11766,7 +11933,15 @@ index 9d1e829..4b561a5 100644
  import type { RefObject } from "preact";
  import type { Dispatch, StateUpdater } from "preact/hooks";
  import { useState } from "preact/hooks";
-@@ -148,7 +149,11 @@ function SortControls({
+@@ -133,6 +134,7 @@ function SortControls({
+ 				onChange={(v) => setSortBy(v as SortKey)}
+ 				options={[
+ 					{ value: "created_at", label: "Created" },
++					{ value: "project", label: "Project" },
+ 					{ value: "updated", label: "Updated" },
+ 					{ value: "priority", label: "Priority" },
+ 					{ value: "status", label: "Status" },
+@@ -148,7 +150,11 @@ function SortControls({
  				aria-label={sortDir === "asc" ? "Sort descending" : "Sort ascending"}
  				onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
  			>
