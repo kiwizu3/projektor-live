@@ -6586,18 +6586,107 @@ index f7a6752..9d39d7a 100644
  			{open && popoverPos && (
  				<Popover
 diff --git a/apps/web/src/islands/IssueDetail.test.tsx b/apps/web/src/islands/IssueDetail.test.tsx
-index d5fc0ee..c77e73e 100644
+index d5fc0ee..4e74dc0 100644
 --- a/apps/web/src/islands/IssueDetail.test.tsx
 +++ b/apps/web/src/islands/IssueDetail.test.tsx
-@@ -1,6 +1,6 @@
+@@ -1,7 +1,8 @@
  import { readFileSync } from "node:fs";
  import { join } from "node:path";
 -import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
 +import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
  import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { __resetProjectStoreForTests, currentProject } from "../lib/project-context";
  import IssueDetail from "./IssueDetail";
  
-@@ -836,3 +836,275 @@ describe("epic children", () => {
+ // PROJ-344: on mobile the two-column body collapses to a column (items-start),
+@@ -150,6 +151,7 @@ interface IssueFixture {
+ 	assignee_id: string | null;
+ 	assignee_name: string | null;
+ 	parent_id: string | null;
++	project_id?: string | null;
+ 	project_key: string | null;
+ 	project_name: string | null;
+ 	type_key: string | null;
+@@ -296,6 +298,78 @@ describe("URL path parsing (pretty-URL fallback)", () => {
+ 	});
+ });
+ 
++// ─── Publishes the issue's project to the shared store (custom.11) ────────
++// On the /issues/view?id=… entry the URL carries no project key until the
++// issue loads and canonicalises the address bar, and ProjectNav deliberately
++// does not resolve from the sticky fallback there — so the issue publishes
++// its own project for the page header instead.
++describe("publishes the issue's project to the shared project store", () => {
++	const ATLAS_ISSUE: IssueFixture = {
++		...PLAIN_ISSUE_DATA,
++		id: "atlas-issue-1",
++		number: 3,
++		title: "Atlas Task",
++		project_id: "p-atlas",
++		project_key: "ATLAS",
++		project_name: "Atlas - STK",
++	};
++
++	beforeEach(() => {
++		__resetProjectStoreForTests();
++	});
++
++	afterEach(() => {
++		__resetProjectStoreForTests();
++	});
++
++	it("sets the shared project to the issue's own project once the issue loads", async () => {
++		setupFetch(ATLAS_ISSUE);
++		render(<IssueDetail issueId="atlas-issue-1" />);
++
++		await waitFor(() => screen.getByText("Atlas Task"));
++		await waitFor(() => {
++			expect(currentProject.value?.id).toBe("p-atlas");
++			expect(currentProject.value?.key).toBe("ATLAS");
++			expect(currentProject.value?.name).toBe("Atlas - STK");
++		});
++	});
++
++	it("replaces a stale different project in the store with the issue's own project", async () => {
++		currentProject.value = {
++			id: "p-voda",
++			key: "VODAFONE",
++			name: "Vodafone",
++			slug: "vodafone",
++			color: null,
++		};
++		setupFetch(ATLAS_ISSUE);
++		render(<IssueDetail issueId="atlas-issue-1" />);
++
++		await waitFor(() => screen.getByText("Atlas Task"));
++		await waitFor(() => expect(currentProject.value?.id).toBe("p-atlas"));
++		expect(currentProject.value?.name).toBe("Atlas - STK");
++	});
++
++	it("does not overwrite a full summary for the same project with the partial one", async () => {
++		currentProject.value = {
++			id: "p-atlas",
++			key: "ATLAS",
++			name: "Atlas - STK",
++			slug: "atlas-stk",
++			color: "#0369a1",
++		};
++		setupFetch(ATLAS_ISSUE);
++		render(<IssueDetail issueId="atlas-issue-1" />);
++
++		await waitFor(() => screen.getByText("Atlas Task"));
++		// The publish must leave the already-resolved summary alone — the
++		// slug and colour it carries would otherwise be lost.
++		await waitFor(() => expect(currentProject.value?.id).toBe("p-atlas"));
++		expect(currentProject.value?.slug).toBe("atlas-stk");
++		expect(currentProject.value?.color).toBe("#0369a1");
++	});
++});
++
+ // ─── PROJ-98: workspace-slug header contract ──────────────────────────────────
+ 
+ function makeFetchForDetail(issueData: IssueFixture) {
+@@ -836,3 +910,275 @@ describe("epic children", () => {
  		expect((await screen.findAllByText("Paged child 2")).length).toBeGreaterThan(0);
  	});
  });
@@ -6874,15 +6963,18 @@ index d5fc0ee..c77e73e 100644
 +	});
 +});
 diff --git a/apps/web/src/islands/IssueDetail.tsx b/apps/web/src/islands/IssueDetail.tsx
-index 9944387..07f70c4 100644
+index 9944387..7f2624e 100644
 --- a/apps/web/src/islands/IssueDetail.tsx
 +++ b/apps/web/src/islands/IssueDetail.tsx
-@@ -1,3 +1,4 @@
+@@ -1,5 +1,7 @@
 +import { ArrowLeftIcon, ExclamationTriangleIcon } from "@heroicons/react/24/outline";
  import { useCallback, useEffect, useState } from "preact/hooks";
  import { formatIssueRef } from "../lib/issue-ref";
++import { currentProject } from "../lib/project-context";
  import { ApiError, apiFetch } from "../utils/api-client";
-@@ -9,6 +10,7 @@ import {
+ import { claimPrefetchedIssue } from "../utils/issue-prefetch";
+ import { issueUrl } from "../utils/issue-url";
+@@ -9,6 +11,7 @@ import {
  	BodySection,
  	ChildIssuesSection,
  	CommentsSection,
@@ -6890,7 +6982,7 @@ index 9944387..07f70c4 100644
  	ParentBadge,
  	RefChip,
  	RelationsSection,
-@@ -22,6 +24,7 @@ import type {
+@@ -22,6 +25,7 @@ import type {
  	IssueData,
  	IssueLink,
  	Member,
@@ -6898,7 +6990,7 @@ index 9944387..07f70c4 100644
  	TaskStatus,
  	TaskType,
  } from "./issue-detail-helpers";
-@@ -114,6 +117,26 @@ async function loadIssue(ref: string, workspaceSlug: string | undefined): Promis
+@@ -114,6 +118,26 @@ async function loadIssue(ref: string, workspaceSlug: string | undefined): Promis
  	return apiFetch<IssueData>(`/api/issues/${ref}`, { workspaceSlug });
  }
  
@@ -6925,7 +7017,7 @@ index 9944387..07f70c4 100644
  function useBackHref() {
  	const [backHref, setBackHref] = useState<string | null>(null);
  
-@@ -122,8 +145,10 @@ function useBackHref() {
+@@ -122,8 +146,10 @@ function useBackHref() {
  			const ref = document.referrer;
  			if (!ref) return;
  			const url = new URL(ref);
@@ -6938,7 +7030,7 @@ index 9944387..07f70c4 100644
  			}
  		} catch {
  			// ignore — invalid referrer
-@@ -133,6 +158,40 @@ function useBackHref() {
+@@ -133,6 +159,40 @@ function useBackHref() {
  	return backHref;
  }
  
@@ -6979,7 +7071,34 @@ index 9944387..07f70c4 100644
  function useIssueLinks(readKey: string, workspaceSlug: string | undefined) {
  	const [links, setLinks] = useState<IssueLink[]>([]);
  	const [fetchingLinks, setFetchingLinks] = useState(false);
-@@ -379,6 +438,7 @@ function useIssueMutations(
+@@ -184,6 +244,26 @@ function useEpicRelations(issue: IssueData | null, workspaceSlug: string | undef
+ 			document.title = `${formatIssueRef(issue.project_key, issue.number)} - ${issue.title}`;
+ 		}
+ 
++		// Publish the issue's own project to the shared store so the page
++		// header (ProjectNav) shows this issue's project: on the
++		// /issues/view?id=… entry the URL carries no project key until the
++		// canonicalisation above rewrites it, and ProjectNav deliberately
++		// does not resolve from the sticky last-visited project there.
++		// Only id/key/name are known here (no slug/colour); ProjectNav
++		// upgrades to the full summary once the canonical URL gives it the
++		// path key. Never overwrite a summary for the same project.
++		if (issue.project_id && issue.project_key) {
++			if (!currentProject.value || currentProject.value.id !== issue.project_id) {
++				currentProject.value = {
++					id: issue.project_id,
++					key: issue.project_key,
++					name: issue.project_name ?? issue.project_key,
++					slug: null,
++					color: null,
++				};
++			}
++		}
++
+ 		// Fetch parent issue (any type — not just epics)
+ 		if (issue.parent_id) {
+ 			apiFetch<IssueData>(`/api/issues/${issue.parent_id}`, { workspaceSlug })
+@@ -379,6 +459,7 @@ function useIssueMutations(
  	const [updatingStatus, setUpdatingStatus] = useState(false);
  	const [updatingPriority, setUpdatingPriority] = useState(false);
  	const [updatingAssignee, setUpdatingAssignee] = useState(false);
@@ -6987,7 +7106,7 @@ index 9944387..07f70c4 100644
  	const [updatingType, setUpdatingType] = useState(false);
  	const [typeChangeError, setTypeChangeError] = useState<string | null>(null);
  
-@@ -466,16 +526,20 @@ function useIssueMutations(
+@@ -466,16 +547,20 @@ function useIssueMutations(
  		}
  	}
  
@@ -7012,7 +7131,7 @@ index 9944387..07f70c4 100644
  					}
  				: prev
  		);
-@@ -485,7 +549,7 @@ function useIssueMutations(
+@@ -485,7 +570,7 @@ function useIssueMutations(
  			await apiFetch(`/api/issues/${issueId}`, {
  				workspaceSlug,
  				method: "PATCH",
@@ -7021,7 +7140,7 @@ index 9944387..07f70c4 100644
  			});
  		} catch {
  			await fetchIssue();
-@@ -494,15 +558,36 @@ function useIssueMutations(
+@@ -494,15 +579,36 @@ function useIssueMutations(
  		}
  	}
  
@@ -7059,7 +7178,7 @@ index 9944387..07f70c4 100644
  		changeType,
  	};
  }
-@@ -511,15 +596,18 @@ function IssueBreadcrumb({ issue, backHref }: { issue: IssueData; backHref: stri
+@@ -511,15 +617,18 @@ function IssueBreadcrumb({ issue, backHref }: { issue: IssueData; backHref: stri
  	return (
  		<nav class="text-sm text-text-muted mb-5">
  			{issue.type_key === "epic" ? (
@@ -7082,7 +7201,7 @@ index 9944387..07f70c4 100644
  				</a>
  			)}
  		</nav>
-@@ -548,14 +636,17 @@ function IssueDetailView(
+@@ -548,14 +657,17 @@ function IssueDetailView(
  		statuses: TaskStatus[];
  		taskTypes: TaskType[];
  		members: Member[];
@@ -7101,7 +7220,7 @@ index 9944387..07f70c4 100644
  		changeType: (typeId: string) => void;
  		fetchIssue: () => Promise<void>;
  	}>
-@@ -572,7 +663,9 @@ function IssueDetailView(
+@@ -572,7 +684,9 @@ function IssueDetailView(
  					class="mb-4 px-[0.875rem] py-2 bg-warning-bg border border-warning-border
  						rounded-md text-sm text-text-base flex items-center gap-2"
  				>
@@ -7112,7 +7231,7 @@ index 9944387..07f70c4 100644
  					<span>
  						Blocked by {props.blockedByLinks.length} issue
  						{props.blockedByLinks.length > 1 ? "s" : ""}
-@@ -585,6 +678,12 @@ function IssueDetailView(
+@@ -585,6 +699,12 @@ function IssueDetailView(
  				<div class="flex items-center gap-2 mb-3 flex-wrap">
  					<RefChip issueRef={props.issueRef} copyUrl={props.copyUrl} />
  					<ShareButton issueId={issueId} workspaceSlug={workspaceSlug} />
@@ -7125,7 +7244,7 @@ index 9944387..07f70c4 100644
  					{issue.type_name && (
  						<span
  							class="inline-flex items-center px-2 py-[0.125rem] rounded bg-surface border
-@@ -618,14 +717,17 @@ function IssueDetailView(
+@@ -618,14 +738,17 @@ function IssueDetailView(
  						statuses={props.statuses}
  						taskTypes={props.taskTypes}
  						members={props.members}
@@ -7144,7 +7263,7 @@ index 9944387..07f70c4 100644
  						changeType={props.changeType}
  						fetchIssue={props.fetchIssue}
  					/>
-@@ -710,15 +812,19 @@ export default function IssueDetail({
+@@ -710,15 +833,19 @@ export default function IssueDetail({
  
  	const { parentEpic, childIssues } = useEpicRelations(issue, workspaceSlug);
  
@@ -7165,7 +7284,7 @@ index 9944387..07f70c4 100644
  		changeType,
  	} = useIssueMutations({
  		issue,
-@@ -782,14 +888,17 @@ export default function IssueDetail({
+@@ -782,14 +909,17 @@ export default function IssueDetail({
  			statuses={statuses}
  			taskTypes={taskTypes}
  			members={members}
@@ -8910,7 +9029,7 @@ index 03b32c5..e0ded42 100644
  					)
  				)}
 diff --git a/apps/web/src/islands/ProjectNav.test.tsx b/apps/web/src/islands/ProjectNav.test.tsx
-index 7cdd13d..c327ca0 100644
+index 7cdd13d..7837eb5 100644
 --- a/apps/web/src/islands/ProjectNav.test.tsx
 +++ b/apps/web/src/islands/ProjectNav.test.tsx
 @@ -6,7 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8928,7 +9047,15 @@ index 7cdd13d..c327ca0 100644
  
  function mockFetchProject(project: typeof PROJECT | null) {
  	vi.stubGlobal(
-@@ -59,11 +65,53 @@ function stubNavMeasurements(containerWidth: number, tabWidth: number) {
+@@ -32,6 +38,7 @@ let clientWidthDescriptor: PropertyDescriptor | undefined;
+ 
+ beforeEach(() => {
+ 	__resetProjectStoreForTests();
++	localStorage.clear();
+ 	offsetWidthDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+ 	clientWidthDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+ });
+@@ -59,11 +66,145 @@ function stubNavMeasurements(containerWidth: number, tabWidth: number) {
  }
  
  describe("ProjectNav", () => {
@@ -8976,17 +9103,109 @@ index 7cdd13d..c327ca0 100644
 +		expect(screen.getByRole("link", { name: "Sprints" }).getAttribute("href")).toBe("/sprints");
 +	});
 +
-+	it("still resolves a project on a detail page with no project param", async () => {
-+		// /feedback/<sourceId> is a detail page, not a list page: the nav keeps
-+		// the old resolution (last-visited / first project) there.
++	it("still resolves a project on a feedback detail page whose path carries no project key", async () => {
++		// /feedback/<sourceId> is a detail page whose path carries no project
++		// key (unlike the issue pretty path /projects/<KEY>/issues/<N>/…,
++		// which resolves from the path): the nav keeps the old resolution
++		// (last-visited / first project) there.
 +		window.history.pushState({}, "", "/feedback/src-1");
 +		mockFetchProject(PROJECT);
 +		render(<ProjectNav />);
 +		expect(await screen.findByText("Projektor")).toBeTruthy();
++	});
++
++	// Detail-page header resolves from the pretty path key (custom.11):
++	// opening an issue from All Projects must show the issue's own
++	// project, never the sticky last-visited one.
++	it("resolves the project from a /projects/<KEY>/issues/<N>/… path, not the last-visited project", async () => {
++		const ATLAS = {
++			id: "p-atlas",
++			key: "ATLAS",
++			name: "Atlas - STK",
++			slug: "atlas-stk",
++			color: null,
++		};
++		const VODA = { id: "p-voda", key: "VODAFONE", name: "Vodafone", slug: "vodafone", color: null };
++		// Last-visited project is Vodafone — the sticky fallback would show it.
++		localStorage.setItem("projektor-last-project-id", "p-voda");
++		vi.stubGlobal(
++			"fetch",
++			vi.fn().mockImplementation((url: string) => {
++				if (String(url).endsWith("/api/projects")) {
++					return Promise.resolve({ ok: true, json: () => Promise.resolve([ATLAS, VODA]) });
++				}
++				return Promise.resolve({ ok: true, json: () => Promise.resolve(ATLAS) });
++			})
++		);
++		try {
++			window.history.pushState({}, "", "/projects/ATLAS/issues/3/quiz-ui");
++			render(<ProjectNav />);
++			expect(await screen.findByText("Atlas - STK")).toBeTruthy();
++			expect(screen.getByText("ATLAS")).toBeTruthy();
++			expect(screen.queryByText("Vodafone")).toBeNull();
++			expect(screen.getByRole("link", { name: "Issues" }).getAttribute("href")).toBe(
++				"/issues?project=ATLAS"
++			);
++		} finally {
++			vi.unstubAllGlobals();
++			localStorage.removeItem("projektor-last-project-id");
++		}
++	});
++
++	it("never shows a stale project that contradicts the URL hint", async () => {
++		// The shared store still holds the previous page's project
++		// (Vodafone) when the nav mounts on an Atlas issue: the first
++		// render must not show it — the hinted project resolves instead.
++		const { currentProject } = await import("../lib/project-context");
++		const ATLAS = {
++			id: "p-atlas",
++			key: "ATLAS",
++			name: "Atlas - STK",
++			slug: "atlas-stk",
++			color: null,
++		};
++		const VODA = { id: "p-voda", key: "VODAFONE", name: "Vodafone", slug: "vodafone", color: null };
++		currentProject.value = { ...VODA };
++		vi.stubGlobal(
++			"fetch",
++			vi.fn().mockImplementation((url: string) => {
++				if (String(url).endsWith("/api/projects")) {
++					return Promise.resolve({ ok: true, json: () => Promise.resolve([ATLAS, VODA]) });
++				}
++				return Promise.resolve({ ok: true, json: () => Promise.resolve(ATLAS) });
++			})
++		);
++		try {
++			window.history.pushState({}, "", "/projects/ATLAS/issues/3/quiz-ui");
++			render(<ProjectNav />);
++			expect(screen.queryByText("Vodafone")).toBeNull();
++			expect(await screen.findByText("Atlas - STK")).toBeTruthy();
++			expect(screen.queryByText("Vodafone")).toBeNull();
++		} finally {
++			vi.unstubAllGlobals();
++		}
++	});
++
++	it("renders nothing — no sticky project, no error — on /issues/view?id=… with no project key yet", () => {
++		// The /issues/view?id=<issue-uuid> entry carries no project key in
++		// the URL (?id= is the issue id, not a project id). The header
++		// waits for the issue to publish its own project; it must not
++		// resolve the sticky fallback and must not error on the unknown id.
++		window.history.pushState({}, "", "/issues/view?id=some-issue-uuid");
++		const fetchMock = vi.fn().mockRejectedValue(new Error("must not fetch"));
++		vi.stubGlobal("fetch", fetchMock);
++		try {
++			const { container } = render(<ProjectNav />);
++			expect(container.textContent).toBe("");
++			expect(fetchMock).not.toHaveBeenCalled();
++			expect(screen.queryByRole("alert")).toBeNull();
++		} finally {
++			vi.unstubAllGlobals();
++		}
  	});
  
  	it("renders the project name and key badge once the fetch resolves", async () => {
-@@ -74,6 +122,22 @@ describe("ProjectNav", () => {
+@@ -74,6 +215,22 @@ describe("ProjectNav", () => {
  		expect(screen.getByText("PROJ")).toBeTruthy();
  	});
  
@@ -9009,7 +9228,7 @@ index 7cdd13d..c327ca0 100644
  	it("marks the tab matching the current pathname as active", async () => {
  		window.history.pushState({}, "", "/issues?id=p1");
  		mockFetchProject(PROJECT);
-@@ -165,6 +229,25 @@ describe("ProjectNav", () => {
+@@ -165,6 +322,25 @@ describe("ProjectNav", () => {
  		expect(screen.queryByRole("button", { name: /about epic/i })).toBeNull();
  	});
  
@@ -9035,7 +9254,7 @@ index 7cdd13d..c327ca0 100644
  	it("renders a Feedback tab linking to /feedback?projectId", async () => {
  		vi.stubGlobal(
  			"fetch",
-@@ -182,7 +265,7 @@ describe("ProjectNav", () => {
+@@ -182,7 +358,7 @@ describe("ProjectNav", () => {
  		window.history.pushState({}, "", "/metrics?projectId=p1");
  		render(<ProjectNav workspaceSlug="my-ws" />);
  		const link = (await screen.findByText("Feedback")) as HTMLAnchorElement;
@@ -9044,7 +9263,7 @@ index 7cdd13d..c327ca0 100644
  	});
  });
  
-@@ -233,7 +316,7 @@ describe("ProjectNav — Priority+ overflow menu", () => {
+@@ -233,7 +409,7 @@ describe("ProjectNav — Priority+ overflow menu", () => {
  		expect(feedbackItem.getAttribute("aria-current")).toBe("page");
  	});
  
@@ -9053,7 +9272,7 @@ index 7cdd13d..c327ca0 100644
  		window.history.pushState({}, "", "/issues?id=p1");
  		mockFetchProject(PROJECT);
  		stubNavMeasurements(340, 90);
-@@ -245,9 +328,9 @@ describe("ProjectNav — Priority+ overflow menu", () => {
+@@ -245,9 +421,9 @@ describe("ProjectNav — Priority+ overflow menu", () => {
  		expect(menu).toBeTruthy();
  
  		const wikiItem = screen.getByRole("menuitem", { name: "Wiki" });
@@ -9066,7 +9285,7 @@ index 7cdd13d..c327ca0 100644
  		fireEvent.click(wikiItem);
  		expect(screen.queryByRole("menu")).toBeNull();
 diff --git a/apps/web/src/islands/ProjectNav.tsx b/apps/web/src/islands/ProjectNav.tsx
-index 734d95b..5350b40 100644
+index 734d95b..33b3d9b 100644
 --- a/apps/web/src/islands/ProjectNav.tsx
 +++ b/apps/web/src/islands/ProjectNav.tsx
 @@ -1,3 +1,4 @@
@@ -9082,15 +9301,17 @@ index 734d95b..5350b40 100644
  
  interface Props {
  	workspaceSlug?: string;
-@@ -21,6 +23,24 @@ const TABS: Array<{ label: string; path: string }> = [
+@@ -21,6 +23,26 @@ const TABS: Array<{ label: string; path: string }> = [
  	{ label: "Feedback", path: "/feedback" },
  ];
  
 +// Global list pages: landing on one with no project param in the URL is the
 +// unfiltered "All Projects" view, not a missing project to backfill from the
-+// last-visited or first project. Detail pages (a feedback source, an issue, a
-+// wiki page, a project overview) are not list pages, so they keep resolving
-+// a project the old way.
++// last-visited or first project. Detail pages are not list pages — but an
++// issue detail page's pretty path carries its own project key
++// (/projects/<KEY>/issues/<N>/…), so it resolves from the path instead of
++// the sticky fallback. The feedback source detail page has no project key
++// in its path or query, so it keeps the old resolution there.
 +const LIST_PATHS = ["/issues", "/wiki", "/sprints", "/epics", "/metrics", "/feedback"];
 +
 +// Global href for a tab in the All Projects view. Issues is the unfiltered
@@ -9107,12 +9328,47 @@ index 734d95b..5350b40 100644
  const KEY_BADGE_CLASS =
  	"font-mono text-[0.72rem] font-medium px-[0.4rem] py-[0.1rem] rounded-[3px] bg-surface border border-border" +
  	" text-text-muted";
-@@ -103,9 +123,21 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
- 					);
- 				})();
+@@ -92,20 +114,63 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 		setActivePath(window.location.pathname);
+ 	}, []);
  
 +	const pathname =
 +		typeof window === "undefined" ? "" : window.location.pathname.replace(/\/+$/, "") || "/";
++
++	// The issue detail pretty path carries the issue's own project key.
++	// Resolving from it means the header shows that project, never the
++	// sticky last-visited one — even when the issue was opened from All
++	// Projects. The same pretty URL is served as /issues/view by the
++	// Worker's fallback, where the key arrives once the issue loads and
++	// canonicalises the address bar; until then there is no hint at all.
++	const issuePathKey =
++		typeof window === "undefined"
++			? null
++			: (window.location.pathname.match(/^\/projects\/([^/]+)\/issues\/\d+(?:\/|$)/)?.[1] ?? null);
++	const isIssueDetail = !!issuePathKey || pathname === "/issues/view";
++
+ 	const hint =
+ 		typeof window === "undefined"
+ 			? null
+ 			: (() => {
+ 					const params = new URLSearchParams(window.location.search);
+ 					const slugMatch = window.location.pathname.match(/^\/projects\/view\/([^/]+)\/?$/);
++					// Path-derived hints first: the path is the page's identity.
++					// On the issue detail route ?id= is the *issue* id, not a
++					// project id, so it must never be read as a project hint
++					// there — the project comes from the path key, or (on
++					// /issues/view?id=… before the issue loads) from the
++					// shared signal the issue publishes.
+ 					return (
+-						params.get("id") || params.get("projectId") || slugMatch?.[1] || params.get("project")
++						slugMatch?.[1] ||
++						issuePathKey ||
++						params.get("projectId") ||
++						params.get("project") ||
++						(!isIssueDetail ? params.get("id") : null)
+ 					);
+ 				})();
+ 
 +	// No project param on a global list page = the All Projects view. The
 +	// store's sticky last-project (or first project) must not leak into it.
 +	const isAllProjects = !hint && LIST_PATHS.includes(pathname);
@@ -9126,15 +9382,23 @@ index 734d95b..5350b40 100644
 +			if (pageLabel) document.title = `${pageLabel} — All Projects`;
 +			return;
 +		}
++		if (isIssueDetail && !hint) {
++			// No project key in the URL yet (the /issues/view?id=… entry,
++			// before the issue loads and canonicalises the address bar).
++			// The issue's own project arrives via the shared signal, which
++			// the issue publishes once loaded — never resolve the sticky
++			// last-visited project here.
++			return;
++		}
  		let cancelled = false;
  		ensureProjectResolved(workspaceSlug, hint || null, matchesHint).then(() => {
  			if (!cancelled && pageLabel && currentProject.value) {
-@@ -115,13 +147,15 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -115,13 +180,15 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  		return () => {
  			cancelled = true;
  		};
 -	}, [workspaceSlug, hint, pageLabel]);
-+	}, [workspaceSlug, hint, pageLabel, isAllProjects]);
++	}, [workspaceSlug, hint, pageLabel, isAllProjects, isIssueDetail]);
  
  	const project = currentProject.value;
  	const error = projectError.value;
@@ -9147,7 +9411,7 @@ index 734d95b..5350b40 100644
  		if (tabRefs.current.length !== TABS.length) return;
  		// Only measure while every tab is rendered (none collapsed into the "More" menu yet) -
  		// collapsed tabs' refs go null, which would otherwise read as 0-width and make
-@@ -134,12 +168,12 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -134,12 +201,12 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  	});
  
  	useEffect(() => {
@@ -9162,7 +9426,7 @@ index 734d95b..5350b40 100644
  
  	useLayoutEffect(() => {
  		const el = containerRef.current;
-@@ -152,7 +186,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -152,7 +219,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  		});
  		observer.observe(el);
  		return () => observer.disconnect();
@@ -9171,16 +9435,26 @@ index 734d95b..5350b40 100644
  
  	useEffect(() => {
  		if (!moreOpen) return;
-@@ -178,7 +212,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -178,7 +245,17 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  		return computeVisibleCount(containerWidth, tabWidths, MORE_TRIGGER_RESERVE_PX, TAB_GAP_PX);
  	}, [tabWidths, containerWidth]);
  
 -	if (!project) {
++	// On an issue detail page with no project key in the URL yet, the
++	// project is still unknown — render nothing rather than a stale or
++	// guessed one. The header appears once the issue publishes its own
++	// project (and the canonical URL gives the path key).
++	if (isIssueDetail && !hint) return null;
++	// A resolved project that contradicts the URL hint is stale — carried
++	// over by client-side navigation from another project — never show it;
++	// the effect above is re-resolving the hinted one.
++	if (!isAllProjects && hint && project && !matchesHint(project, hint)) return null;
++
 +	if (!isAllProjects && !project) {
  		return error ? (
  			<p role="alert" class="text-danger-text px-3 py-2 text-sm">
  				{error}
-@@ -186,14 +220,29 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -186,14 +263,29 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  		) : null;
  	}
  
@@ -9217,7 +9491,7 @@ index 734d95b..5350b40 100644
  
  	const visibleTabs = tabs.slice(0, visibleCount);
  	const overflowTabs = tabs.slice(visibleCount);
-@@ -205,10 +254,14 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -205,10 +297,14 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  			<div class="flex items-center gap-2 px-6 pt-3 pb-[0.375rem] max-sm:px-3 max-sm:pt-1.5 max-sm:pb-1">
  				<a href={overviewHref} class="no-underline">
  					<h2 class="m-0 text-[0.9375rem] max-sm:text-[0.8125rem] font-semibold text-text-base">
@@ -9234,7 +9508,7 @@ index 734d95b..5350b40 100644
  			</div>
  			<nav
  				ref={containerRef}
-@@ -247,7 +300,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+@@ -247,7 +343,7 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
  							aria-current={activeInOverflow ? "true" : undefined}
  							onClick={() => setMoreOpen((open) => !open)}
  						>
@@ -13053,15 +13327,26 @@ index 6ae09e0..41a5f75 100644
    <div class="page-container">
      <IssueList client:load workspaceSlug={workspaceSlug} />
 diff --git a/apps/web/src/pages/issues/view.astro b/apps/web/src/pages/issues/view.astro
-index c30965c..d641637 100644
+index c30965c..9773111 100644
 --- a/apps/web/src/pages/issues/view.astro
 +++ b/apps/web/src/pages/issues/view.astro
-@@ -5,7 +5,7 @@ import IssueDetail from '../../islands/IssueDetail';
+@@ -1,11 +1,18 @@
+ ---
+ import Base from '../../layouts/Base.astro';
+ import IssueDetail from '../../islands/IssueDetail';
++import ProjectNav from '../../islands/ProjectNav';
+ 
  // Issue ID is read from ?id= at runtime by the island (static output cannot use dynamic routes).
  const workspaceSlug = import.meta.env.PUBLIC_WORKSPACE_SLUG as string | undefined;
  ---
 -<Base title="Issue — Projektor">
 +<Base title="Issue — Cadence">
++  <!-- The project header above the issue: it resolves the project from the
++       pretty path key (/projects/<KEY>/issues/<N>/…) when present, and on
++       the /issues/view?id=… entry it waits for the issue to publish its own
++       project — never the sticky last-visited one. No pageLabel: IssueDetail
++       sets the tab title to '<ref> - <title>' itself once the issue loads. -->
++  <ProjectNav client:load workspaceSlug={workspaceSlug} />
    <!-- PROJ-438: the island can't ask for the issue until its bundle has downloaded and
         hydrated — measured at ~445ms on a mobile profile, with nothing else in flight.
         This runs during HTML parse instead and hands the in-flight response to
@@ -13092,15 +13377,28 @@ index 768d3af..b22eace 100644
      <header style="margin-bottom: 1.5rem;">
        <h1 style="margin: 0; font-size: 1.5rem; font-weight: 700; color: var(--text);">My Issues</h1>
 diff --git a/apps/web/src/pages/projects/[projectSlug]/issues/[issueNumber]/[titleSlug].astro b/apps/web/src/pages/projects/[projectSlug]/issues/[issueNumber]/[titleSlug].astro
-index 3ffb24d..850a10f 100644
+index 3ffb24d..a8121b0 100644
 --- a/apps/web/src/pages/projects/[projectSlug]/issues/[issueNumber]/[titleSlug].astro
 +++ b/apps/web/src/pages/projects/[projectSlug]/issues/[issueNumber]/[titleSlug].astro
-@@ -16,7 +16,7 @@ const { projectSlug, issueNumber } = Astro.params as {
+@@ -1,6 +1,7 @@
+ ---
+ import Base from '../../../../../layouts/Base.astro';
+ import IssueDetail from '../../../../../islands/IssueDetail';
++import ProjectNav from '../../../../../islands/ProjectNav';
+ 
+ export async function getStaticPaths() {
+   // Paths are unknown at build time; the island resolves the issue client-side
+@@ -16,7 +17,12 @@ const { projectSlug, issueNumber } = Astro.params as {
  const parsedNumber = parseInt(issueNumber, 10);
  const workspaceSlug = import.meta.env.PUBLIC_WORKSPACE_SLUG as string | undefined;
  ---
 -<Base title="Issue — Projektor">
 +<Base title="Issue — Cadence">
++  <!-- Same header as issues/view.astro (which serves this route in
++       production via the Worker's pretty-URL fallback): resolves the
++       project from the /projects/<KEY>/… path. No pageLabel — IssueDetail
++       sets the tab title itself once the issue loads. -->
++  <ProjectNav client:load workspaceSlug={workspaceSlug} />
    <div class="page-container">
      <IssueDetail
        client:load

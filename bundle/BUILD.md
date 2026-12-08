@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.10)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.11)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -200,12 +200,35 @@ carries local changes that are not in any upstream release:
   the same change. Pinned by 6 new tests in `IssueDetail.test.tsx`
   (bare All Projects referrer, scoped referrer, no referrer, detail-page
   referrer, cross-origin referrer, bare `/epics` referrer); the bare
-  All Projects test was verified to fail on the old code. Known adjacent
-  item, deliberately not changed here: on an issue detail page the
-  `ProjectNav` header still resolves via the sticky last-visited project
-  (existing test asserts that detail-page behaviour), so the header may
-  still name the last-visited project even though Back now goes to the
-  right list.
+  All Projects test was verified to fail on the old code.
+- Issue detail header shows the issue's own project, never the sticky
+  last-visited one (custom.11, Kavinda's approval Dec 8, closing the
+  custom.10 adjacent item). Correction to that item's premise, found while
+  implementing it: `ProjectNav` was never rendered on the issue detail
+  pages at all — so no wrong project could have shown there; the header
+  is added by this change (both entry points: `pages/issues/view.astro`,
+  which also serves the pretty URLs via the Worker's fallback, and the
+  dev-only pretty route). `ProjectNav` now derives its hint from the
+  pretty path key (`/projects/<KEY>/issues/<N>/…`, path hints take
+  precedence over query hints), and on the issue detail route `?id=` is
+  the *issue* id, never a project hint. On `/issues/view?id=…` the URL
+  carries no key until the issue loads and canonicalises the address bar,
+  so the nav renders nothing and does not resolve there — the issue
+  publishes its own project (id/key/name; no slug/colour) to the shared
+  `currentProject` signal once loaded, and the nav upgrades to the full
+  summary once the canonical URL gives it the path key. A resolved
+  project that contradicts the URL hint is stale (carried over by
+  client-side navigation) and is never rendered; the effect re-resolves
+  the hinted one. The feedback source detail page (`/feedback/<id>`)
+  keeps the old fallback — its path carries no project key — and the
+  test that pinned it is re-scoped to say so. No pageLabel on the issue
+  page: IssueDetail sets the tab title to `<ref> - <title>` itself.
+  Pinned by 3 new tests in `ProjectNav.test.tsx` (path-key resolution
+  with the last-visited project seeded to another project, stale-project
+  guard, `/issues/view?id=…` pending state — all three verified to fail
+  on the old `ProjectNav`) and 3 in `IssueDetail.test.tsx` (publish sets
+  the shared project, publish replaces a stale different project,
+  publish never overwrites a full summary for the same project).
 
 ## How it was produced
 
@@ -217,7 +240,7 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.10
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.11
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
@@ -267,6 +290,23 @@ build with `PATH="$HOME/workspace/tools/pnpm/node_modules/.bin:$PATH"` and
   `astro check` still cannot run on this VM (OOM, see the custom.6 note);
   bare `tsc --noEmit` on the web tsconfig again reports only the 13
   pre-existing `packages/types` errors and zero errors in web source.
+- Tests at build time (custom.11): web 94 files, 1155 tests, all passed
+  (exit 0) — first full run green, including the 3 new path-key tests in
+  `ProjectNav.test.tsx` and the 3 new shared-project publish tests in
+  `IssueDetail.test.tsx`; the 3 new `ProjectNav` tests were verified to
+  fail on the old `ProjectNav` (revert check on pristine upstream: 10
+  failures including the 3 new ones; the re-scoped `/feedback/src-1`
+  test passes on old code as designed). API 134 files, 2423 tests, all
+  passed (exit 0; no API files changed). `pnpm lint` (biome) green across
+  565 files (one pre-existing info, not from this change; one
+  `biome check --write` format fix in the new `ProjectNav` code, tests
+  re-run green after it). Production build green; `bundle-budget` green
+  with no update (initial 198.13 KiB gzip, +0.17 KiB from ProjectNav now
+  shipping on the issue page; lazy 1090.40 KiB, worker 412.08 KiB).
+  `astro check` still cannot run on this VM (OOM, see the custom.6 note);
+  bare `tsc --noEmit` on the web tsconfig again reports only the 13
+  pre-existing `packages/types` errors and zero errors in web source.
+  `gen:docs` not run — no operations, schemas, or docs touched.
   `gen:docs` not run — no operations, schemas, or docs touched.
 - Web tests at build time: 94 files, 1125 tests, all passed (exit 0).
   The first run after the rename showed 12 failing tests in 5 files

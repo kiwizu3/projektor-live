@@ -51532,7 +51532,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.10" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.11" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
