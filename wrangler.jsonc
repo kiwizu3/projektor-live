@@ -85,7 +85,11 @@
 		"CF_ACCESS_TEAM_DOMAIN": "weathered-cherry-10b0.cloudflareaccess.com",
 		// Lets the Worker resolve the workspace from the *.workers.dev subdomain,
 		// so API calls work even when the web build sends no X-Workspace-Slug.
-		"WORKSPACE_SUBDOMAIN_ROUTING": "true"
+		"WORKSPACE_SUBDOMAIN_ROUTING": "true",
+		// Guest login (Dec 8, 2026): anyone Cloudflare Access admits auto-joins
+		// the default workspace as a read-only viewer. Guests sign in with a
+		// one-time PIN emailed to them; viewers can read but never write.
+		"AUTO_JOIN_ROLE": "viewer"
 		// Invite-only by default: only ADMIN_EMAILS become owners; everyone else that
 		// Cloudflare Access admits must be invited. To auto-join admitted users, add
 		// AUTO_JOIN_ROLE = "viewer" (or member/admin).
