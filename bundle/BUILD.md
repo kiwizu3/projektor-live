@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.7)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.8)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -140,6 +140,32 @@ carries local changes that are not in any upstream release:
   resolve a project on their own — so their bare tab links land on pages
   that still show one project's content; only Issues and Wiki are genuinely
   global in the All Projects view.
+- Genuine workspace-wide views for Sprints, Epics, Metrics and Feedback
+  (custom.8, closing the custom.7 caveat above): opening any of the four
+  with no project hint in the URL (the All Projects context) now lists
+  content across every visible project and never silently falls back to one
+  project — the shared store fallback (`matchProjectId`, last-visited then
+  first project) is untouched and still governs every island's scoped
+  cold-start; global mode is explicit (no URL hint = global) and simply
+  never calls it. Sprints list via `GET /api/sprints` (no `projectId`;
+  `ListSprintsSchema.projectId` optional, visibility-filtered per project)
+  grouped under project headings, with a project picker on the create form
+  and a count-aware active-sprint notice; Epics list via the issues list
+  with no `project` param and gain a Project column (table + mobile card),
+  the create modal's picker already covered multi-project; Metrics fetch
+  `GET /api/flow-metrics` (new workspace op; same aggregate shape, same
+  window) and hide the per-project Code hotspots section in global mode;
+  Feedback lists via `GET /api/feedback-sources` (new workspace op, with
+  `projectId`/`projectName`/`totalCount`/`lastSeenAt` per source) grouped
+  under project headings, with a project picker in the New source modal.
+  Scoped mode is byte-for-byte the old behaviour on all four pages, and
+  `GET /api/flow-metrics` needed an auth line in `index.ts` (the same
+  two-line precedent as `/api/tool-usage`) — without it the route 500'd
+  with no user on the context. Pinned by API tests for all three new
+  endpoints (owner-aggregates + member-visibility + MCP/REST parity for
+  flow metrics; project labels/totals/last-seen + admin gate for feedback
+  sources; cross-project + member-visibility for sprints) and by
+  global/scoped web tests on all four islands.
 
 ## How it was produced
 
@@ -151,7 +177,7 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.7
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.8
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
@@ -161,19 +187,24 @@ three were copied here verbatim. (`pnpm` 10.18.0 is at
 build with `PATH="$HOME/workspace/tools/pnpm/node_modules/.bin:$PATH"` and
 `npm_config_manage_package_manager_versions=false`.)
 
-- Tests at build time (custom.7): web 94 files, 1128 tests — first full
-  run 1127 passed with 1 failure in `utils/markdown.test.ts` ("serialises
-  overlapping renders", a 5 ms timing race in the mermaid serialisation
-  test, untouched by this change); the file passes standalone 37/37 and a
-  full re-run is green. API 134 files, 2416 tests, all passed (exit 0),
-  twice (coverage run + plain run). `pnpm lint` (biome) green across 565
-  files. Production build green; `bundle-budget` green with no update
-  (initial 196.59 KiB gzip, +0.69 KiB from the ProjectNav change; lazy
-  1090.40 KiB, worker 411.18 KiB, unchanged). `astro check` still cannot
+- Tests at build time (custom.8): web 94 files, 1137 tests, all passed
+  (exit 0) — the first full run showed 8 failures, all in files this change
+  does not touch and all explained: 6 in `src/test/font-subset.test.ts`
+  plus 1 in `IssueDetailParts.test.tsx` failed only because that run was
+  invoked from the repo root (`--root apps/web`), which breaks the tests'
+  cwd-relative font paths; re-run from `apps/web` they pass, and 1 in
+  `utils/markdown.test.ts` ("serialises overlapping renders", the same
+  5 ms timing race noted at custom.7, untouched by this change) passes
+  standalone and in the clean re-run. API 134 files, 2423 tests, all passed
+  (exit 0). `pnpm lint` (biome) green across 565 files. Production build
+  green; `bundle-budget` green with no update
+  (initial 197.88 KiB gzip, +1.29 KiB from the four global views; lazy
+  1090.40 KiB, worker 412.08 KiB). `astro check` still cannot
   run on this VM (OOM, see the custom.6 note); bare `tsc --noEmit` on the
   web tsconfig again reports only the 13 pre-existing `packages/types`
-  errors and zero errors in web source. `gen:docs` not run — this change
-  touches no operations, schemas or docs.
+  errors and zero errors in web source. `gen:docs` run, idempotent on
+  re-run (new `get_workspace_flow_metrics`, `list_workspace_feedback_sources`
+  and workspace `list_sprints` ops in the catalog/OpenAPI).
 - Web tests at build time: 94 files, 1125 tests, all passed (exit 0).
   The first run after the rename showed 12 failing tests in 5 files
   (brand/share-view/Base/WikiPage fixtures still asserting the old

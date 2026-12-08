@@ -45114,6 +45114,10 @@ var CreateFeedbackSourceSchema = external_exports.object({
 var ListFeedbackSourcesSchema = external_exports.object({
   projectId: external_exports.string().min(1, "projectId is required")
 });
+var ListWorkspaceFeedbackSourcesSchema = external_exports.object({});
+var ListFeedbackSourcesServiceSchema = external_exports.object({
+  projectId: external_exports.string().min(1).optional()
+});
 var GetFeedbackSourceSchema = external_exports.object({
   sourceId: external_exports.string().min(1, "sourceId is required")
 });
@@ -45234,11 +45238,38 @@ async function createFeedbackSource(ctx, input) {
 }
 __name(createFeedbackSource, "createFeedbackSource");
 async function listFeedbackSources(ctx, input) {
-  const parsed = ListFeedbackSourcesSchema.safeParse(input);
+  const parsed = ListFeedbackSourcesServiceSchema.safeParse(input);
   if (!parsed.success) throw new ValidationError(parsed.error.flatten());
   const { projectId } = parsed.data;
-  await requireProjectInWorkspace(ctx, projectId);
   if (!isWorkspaceAdmin(ctx.role)) throw new ForbiddenError("Insufficient permissions");
+  if (!projectId) {
+    const { results: results2 } = await ctx.db.prepare(
+      `SELECT s.id, s.project_id, s.token_hash, s.name, s.description, s.is_active,
+           s.allowed_origins, s.created_at, s.revoked_at, p.name AS project_name,
+           COUNT(f.id) AS total_count, MAX(f.created_at) AS last_seen_at
+         FROM feedback_sources s
+         JOIN projects p ON p.id = s.project_id
+         LEFT JOIN feedback f ON f.source_id = s.id
+         WHERE s.workspace_id = ?
+         GROUP BY s.id
+         ORDER BY p.name ASC, s.created_at DESC`
+    ).bind(ctx.workspaceId).all();
+    return (results2 ?? []).map((r) => ({
+      id: r.id,
+      projectId: r.project_id,
+      projectName: r.project_name,
+      name: r.name,
+      description: r.description,
+      isActive: r.is_active === 1,
+      allowedOrigins: parseAllowedOrigins(r.allowed_origins),
+      tokenPreview: `${r.token_hash.slice(0, 12)}\u2026`,
+      createdAt: r.created_at,
+      revokedAt: r.revoked_at,
+      totalCount: r.total_count,
+      lastSeenAt: r.last_seen_at ?? 0
+    }));
+  }
+  await requireProjectInWorkspace(ctx, projectId);
   const { results } = await ctx.db.prepare(
     `SELECT id, token_hash, name, description, is_active, allowed_origins, created_at, revoked_at
        FROM feedback_sources WHERE project_id = ? AND workspace_id = ? ORDER BY created_at DESC`
@@ -45609,6 +45640,16 @@ var feedbackOperations = [
     tier: "read",
     summary: "List a project's feedback sources. Each entry includes id, name, description, whether it is active, its allowed origins, a truncated token preview (never the raw token), and created/revoked timestamps. Admin/owner only.",
     input: ListFeedbackSourcesSchema,
+    run: /* @__PURE__ */ __name((ctx, input) => listFeedbackSources(ctx, input), "run")
+  }),
+  defineOperation({
+    ...base5,
+    id: "list_workspace_feedback_sources",
+    method: "GET",
+    path: "/api/feedback-sources",
+    tier: "read",
+    summary: "Workspace-wide version of list_feedback_sources: every feedback source in the workspace, ordered by project name. Each entry additionally carries its projectId, projectName, totalCount of submitted feedback, and lastSeenAt. Admin/owner only.",
+    input: ListWorkspaceFeedbackSourcesSchema,
     run: /* @__PURE__ */ __name((ctx, input) => listFeedbackSources(ctx, input), "run")
   }),
   defineOperation({
@@ -46131,18 +46172,7 @@ function flowMetricsDefaultStarts(now2) {
 __name(flowMetricsDefaultStarts, "flowMetricsDefaultStarts");
 var MAX_DAY_WINDOW_SECONDS = 366 * DAY;
 var MAX_WEEK_WINDOW_SECONDS = 5 * 365 * DAY;
-var GetFlowMetricsSchema = external_exports.object({
-  projectId: external_exports.string().min(1).meta({ description: "Project UUID" }),
-  since: external_exports.number().int().nonnegative().optional().meta({
-    description: "Only issues completed/active at/after this epoch-seconds time"
-  }),
-  until: external_exports.number().int().nonnegative().optional().meta({
-    description: "Only issues completed/active at/before this epoch-seconds time"
-  }),
-  granularity: external_exports.enum(["day", "week"]).default("week").meta({
-    description: "Throughput bucket granularity, 'day' or 'week' (default 'week'). The window from since to until may span at most 366 days for 'day' and 5 years for 'week', and until must be >= since"
-  })
-}).superRefine((data, ctx) => {
+function refineFlowMetricsWindow(data, ctx) {
   if (data.since === void 0 && data.until === void 0) return;
   const now2 = Math.floor(Date.now() / 1e3);
   let effSince;
@@ -46171,7 +46201,27 @@ var GetFlowMetricsSchema = external_exports.object({
       path: [data.since !== void 0 ? "since" : "until"]
     });
   }
+}
+__name(refineFlowMetricsWindow, "refineFlowMetricsWindow");
+var GetFlowMetricsBase = external_exports.object({
+  projectId: external_exports.string().min(1).meta({ description: "Project UUID" }),
+  since: external_exports.number().int().nonnegative().optional().meta({
+    description: "Only issues completed/active at/after this epoch-seconds time"
+  }),
+  until: external_exports.number().int().nonnegative().optional().meta({
+    description: "Only issues completed/active at/before this epoch-seconds time"
+  }),
+  granularity: external_exports.enum(["day", "week"]).default("week").meta({
+    description: "Throughput bucket granularity, 'day' or 'week' (default 'week'). The window from since to until may span at most 366 days for 'day' and 5 years for 'week', and until must be >= since"
+  })
 });
+var GetFlowMetricsSchema = GetFlowMetricsBase.superRefine(refineFlowMetricsWindow);
+var GetWorkspaceFlowMetricsSchema = GetFlowMetricsBase.omit({
+  projectId: true
+}).superRefine(refineFlowMetricsWindow);
+var GetFlowMetricsServiceSchema = GetFlowMetricsBase.extend({
+  projectId: external_exports.string().min(1).optional()
+}).superRefine(refineFlowMetricsWindow);
 
 // src/services/flow-metrics.ts
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
@@ -46426,14 +46476,17 @@ function buildAgingWip(issues2, now2) {
 __name(buildAgingWip, "buildAgingWip");
 async function fetchWindowCounts(orm, ctx, projectId, opts) {
   const { since, until } = opts;
+  const issueProjectFilter = projectId ? eq(schema_exports.issues.projectId, projectId) : visibleProjectPredicate(ctx, schema_exports.issues.projectId);
+  const wipCapProjectFilter = projectId ? eq(schema_exports.wipCapDenials.projectId, projectId) : visibleProjectPredicate(ctx, schema_exports.wipCapDenials.projectId);
   const countOf = /* @__PURE__ */ __name((query) => sql`(${query})`, "countOf");
   const count3 = sql`count(*)`;
+  const anchor = projectId ? and(eq(schema_exports.projects.id, projectId), eq(schema_exports.projects.workspaceId, ctx.workspaceId)) : eq(schema_exports.projects.workspaceId, ctx.workspaceId);
   const row = await orm.select({
     leaseExpiries: countOf(
       orm.select({ n: count3 }).from(schema_exports.issueLeases).innerJoin(schema_exports.issues, eq(schema_exports.issueLeases.issueId, schema_exports.issues.id)).where(
         and(
           eq(schema_exports.issueLeases.workspaceId, ctx.workspaceId),
-          eq(schema_exports.issues.projectId, projectId),
+          issueProjectFilter,
           eq(schema_exports.issueLeases.releaseReason, "expired"),
           gte(schema_exports.issueLeases.releasedAt, since),
           lte(schema_exports.issueLeases.releasedAt, until)
@@ -46447,7 +46500,7 @@ async function fetchWindowCounts(orm, ctx, projectId, opts) {
       ).where(
         and(
           eq(schema_exports.issueFileClaims.workspaceId, ctx.workspaceId),
-          eq(schema_exports.issues.projectId, projectId),
+          issueProjectFilter,
           isNotNull(schema_exports.issueFileClaims.agentId),
           or(
             and(
@@ -46473,7 +46526,7 @@ async function fetchWindowCounts(orm, ctx, projectId, opts) {
       orm.select({ n: count3 }).from(schema_exports.issueGateRejections).innerJoin(schema_exports.issues, eq(schema_exports.issueGateRejections.issueId, schema_exports.issues.id)).where(
         and(
           eq(schema_exports.issueGateRejections.workspaceId, ctx.workspaceId),
-          eq(schema_exports.issues.projectId, projectId),
+          issueProjectFilter,
           gte(schema_exports.issueGateRejections.occurredAt, since),
           lte(schema_exports.issueGateRejections.occurredAt, until)
         )
@@ -46485,7 +46538,7 @@ async function fetchWindowCounts(orm, ctx, projectId, opts) {
       orm.select({ n: count3 }).from(schema_exports.wipCapDenials).where(
         and(
           eq(schema_exports.wipCapDenials.workspaceId, ctx.workspaceId),
-          eq(schema_exports.wipCapDenials.projectId, projectId),
+          wipCapProjectFilter,
           gte(schema_exports.wipCapDenials.occurredAt, since),
           lte(schema_exports.wipCapDenials.occurredAt, until)
         )
@@ -46495,13 +46548,13 @@ async function fetchWindowCounts(orm, ctx, projectId, opts) {
       orm.select({ n: count3 }).from(schema_exports.issues).where(
         and(
           eq(schema_exports.issues.workspaceId, ctx.workspaceId),
-          eq(schema_exports.issues.projectId, projectId),
+          issueProjectFilter,
           lte(schema_exports.issues.createdAt, opts.createdUntil),
           sql`${schema_exports.issues.doneAt} < ${opts.doneBefore}`
         )
       )
     )
-  }).from(schema_exports.projects).where(and(eq(schema_exports.projects.id, projectId), eq(schema_exports.projects.workspaceId, ctx.workspaceId))).get();
+  }).from(schema_exports.projects).where(anchor).limit(1).get();
   return {
     leaseExpiries: Number(row?.leaseExpiries ?? 0),
     abandonedClaims: Number(row?.abandonedClaims ?? 0),
@@ -46512,10 +46565,10 @@ async function fetchWindowCounts(orm, ctx, projectId, opts) {
 }
 __name(fetchWindowCounts, "fetchWindowCounts");
 async function getFlowMetrics(ctx, raw2) {
-  const result = GetFlowMetricsSchema.safeParse(raw2);
+  const result = GetFlowMetricsServiceSchema.safeParse(raw2);
   if (!result.success) throw new ValidationError(result.error.flatten());
   const { projectId, since, until, granularity } = result.data;
-  await assertProjectExists2(ctx, projectId);
+  if (projectId) await assertProjectExists2(ctx, projectId);
   const orm = drizzle2(ctx.db, { schema: schema_exports });
   const now2 = Math.floor(Date.now() / 1e3);
   const defaults = flowMetricsDefaultStarts(now2);
@@ -46532,7 +46585,7 @@ async function getFlowMetrics(ctx, raw2) {
   const inSqlWindow = /* @__PURE__ */ __name((i2) => i2.createdAt <= createdUntil && (doneBefore === void 0 || i2.doneAt === null || i2.doneAt >= doneBefore), "inSqlWindow");
   const projectScope = and(
     eq(schema_exports.issues.workspaceId, ctx.workspaceId),
-    eq(schema_exports.issues.projectId, projectId)
+    projectId ? eq(schema_exports.issues.projectId, projectId) : visibleProjectPredicate(ctx, schema_exports.issues.projectId)
   );
   const loaded = await orm.select({
     id: schema_exports.issues.id,
@@ -46578,7 +46631,7 @@ async function getFlowMetrics(ctx, raw2) {
     ).get(),
     // PROJ-334: same window as the throughput/CFD/etc. buckets below — the "selected
     // window" the tile row is scoped to.
-    fetchWindowCounts(orm, ctx, projectId, {
+    fetchWindowCounts(orm, ctx, projectId ?? null, {
       since: throughputSince,
       until: throughputUntil,
       doneBefore,
@@ -46664,12 +46717,29 @@ __name(getFlowMetrics, "getFlowMetrics");
 // src/operations/flow-metrics.ts
 var DEFAULT_AGING_WIP = 10;
 var MAX_AGING_WIP = 50;
-var FlowMetricsInput = GetFlowMetricsSchema.safeExtend({
+var AgingWipInput = {
   agingWipLimit: external_exports.number().int().min(1).max(MAX_AGING_WIP).default(DEFAULT_AGING_WIP).meta({ description: `How many of the oldest open items agingWip lists (1-${MAX_AGING_WIP})` }),
   verbose: external_exports.boolean().optional().meta({
     description: "Return the raw response (agingWip as every open item's id and ageSeconds)"
   })
-});
+};
+var FlowMetricsInput = GetFlowMetricsSchema.safeExtend(AgingWipInput);
+var WorkspaceFlowMetricsInput = GetWorkspaceFlowMetricsSchema.safeExtend(AgingWipInput);
+var FLOW_METRICS_KEYWORDS = [
+  "cycle time",
+  "lead time",
+  "throughput",
+  "wip",
+  "cfd",
+  "dora",
+  "velocity",
+  "aging"
+];
+var FLOW_METRICS_SUMMARY_BODY = `Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency \u2014 human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed\u2192done) while flowEfficiency divides by leadTime (ready\u2192done), so flowEfficiency is always \u2264 autonomyRatio when there's a ready\u2192claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest ${DEFAULT_AGING_WIP} open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response.`;
+function flowMetricsMcpResult(result, input, ctx) {
+  return input.verbose ? result : oldestAgingWip(ctx, result, input.agingWipLimit);
+}
+__name(flowMetricsMcpResult, "flowMetricsMcpResult");
 async function oldestAgingWip(ctx, metrics, limit) {
   const oldest = [...metrics.agingWip].sort((a, b) => b.ageSeconds - a.ageSeconds).slice(0, limit);
   const rows = /* @__PURE__ */ new Map();
@@ -46700,14 +46770,30 @@ var flowMetricsOperations = [
     path: "/api/projects/:projectId/flow-metrics",
     domain: "flow-metrics",
     tier: "read",
-    keywords: ["cycle time", "lead time", "throughput", "wip", "cfd", "dora", "velocity", "aging"],
-    summary: `Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency \u2014 human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics for a project. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed\u2192done) while flowEfficiency divides by leadTime (ready\u2192done), so flowEfficiency is always \u2264 autonomyRatio when there's a ready\u2192claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest ${DEFAULT_AGING_WIP} open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response.`,
+    keywords: FLOW_METRICS_KEYWORDS,
+    summary: FLOW_METRICS_SUMMARY_BODY + " Scoped to one project.",
     input: FlowMetricsInput,
     run: /* @__PURE__ */ __name((ctx, { projectId, since, until, granularity }) => getFlowMetrics(ctx, { projectId, since, until, granularity }), "run"),
-    mcpResult: /* @__PURE__ */ __name((result, { agingWipLimit, verbose: verbose4 }, ctx) => verbose4 ? result : oldestAgingWip(
-      ctx,
+    mcpResult: /* @__PURE__ */ __name((result, input, ctx) => flowMetricsMcpResult(
       result,
-      agingWipLimit
+      input,
+      ctx
+    ), "mcpResult")
+  }),
+  defineOperation({
+    id: "get_workspace_flow_metrics",
+    method: "GET",
+    path: "/api/flow-metrics",
+    domain: "flow-metrics",
+    tier: "read",
+    keywords: FLOW_METRICS_KEYWORDS,
+    summary: "Workspace-wide version of get_flow_metrics: the same metrics aggregated across every project visible to the caller (owner/admin see all; everyone else only granted projects) \u2014 percentiles and time series are computed over the combined issue set, never merged from per-project aggregates. " + FLOW_METRICS_SUMMARY_BODY,
+    input: WorkspaceFlowMetricsInput,
+    run: /* @__PURE__ */ __name((ctx, { since, until, granularity }) => getFlowMetrics(ctx, { since, until, granularity }), "run"),
+    mcpResult: /* @__PURE__ */ __name((result, input, ctx) => flowMetricsMcpResult(
+      result,
+      input,
+      ctx
     ), "mcpResult")
   })
 ];
@@ -48887,7 +48973,9 @@ init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
 var SprintStatusEnum = external_exports.enum(["planned", "active", "completed"]);
 var ListSprintsSchema = external_exports.object({
-  projectId: external_exports.string().uuid().meta({ description: "Project UUID" })
+  projectId: external_exports.string().uuid().optional().meta({
+    description: "Project UUID. Omit for a workspace-wide list across every project visible to the caller."
+  })
 });
 var CreateSprintSchema = external_exports.object({
   projectId: external_exports.string().uuid(),
@@ -48933,10 +49021,15 @@ async function listSprints(ctx, raw2) {
   const result = ListSprintsSchema.safeParse(raw2);
   if (!result.success) throw new ValidationError(result.error.flatten());
   const { projectId } = result.data;
+  const orm = drizzle2(ctx.db, { schema: schema_exports });
+  if (!projectId) {
+    const visible = visibleProjectPredicate(ctx, schema_exports.sprints.projectId);
+    const items2 = await orm.select().from(schema_exports.sprints).where(and(eq(schema_exports.sprints.workspaceId, ctx.workspaceId), visible)).orderBy(asc(schema_exports.sprints.createdAt));
+    return { items: items2 };
+  }
   if (!isWorkspaceAdmin(ctx.role) && await effectiveProjectRole(ctx, projectId) === null) {
     return { items: [] };
   }
-  const orm = drizzle2(ctx.db, { schema: schema_exports });
   const items = await orm.select().from(schema_exports.sprints).where(
     and(eq(schema_exports.sprints.workspaceId, ctx.workspaceId), eq(schema_exports.sprints.projectId, projectId))
   ).orderBy(asc(schema_exports.sprints.createdAt));
@@ -49082,7 +49175,7 @@ var sprintOperations = [
     method: "GET",
     path: "/api/sprints",
     tier: "read",
-    summary: "List sprints for a project, ordered by creation date",
+    summary: "List sprints for a project, ordered by creation date. Omit projectId for a workspace-wide list across every project visible to the caller.",
     input: ListSprintsSchema,
     run: /* @__PURE__ */ __name((ctx, input) => listSprints(ctx, input), "run")
   }),
@@ -50639,7 +50732,7 @@ router3.get("/:id", async (c) => {
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
-var flowMetricsRouter = operationsRouter("/api/projects", flowMetricsOperations);
+var flowMetricsRouter = operationsRouter("/api", flowMetricsOperations);
 
 // src/routes/groups.ts
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
@@ -51439,7 +51532,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.7" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.8" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
@@ -53255,6 +53348,8 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
 app.use("/api/issue-leases/*", authMiddleware, workspaceMiddleware);
 app.use("/api/tool-usage", authMiddleware, workspaceMiddleware);
 app.use("/api/tool-usage/*", authMiddleware, workspaceMiddleware);
+app.use("/api/flow-metrics", authMiddleware, workspaceMiddleware);
+app.use("/api/flow-metrics/*", authMiddleware, workspaceMiddleware);
 app.use("/api/admin/*", authMiddleware, workspaceMiddleware);
 app.use("/api/agent-messages/*", authMiddleware, workspaceMiddleware);
 app.use("/api/feedback-sources/*", authMiddleware, workspaceMiddleware);
@@ -53272,7 +53367,7 @@ app.route("/api/workspaces", router10);
 app.route("/api/workspaces", groupsRouter);
 app.route("/api/workspaces", workspaceProjectsRouter);
 app.route("/api/projects", projectsRouter);
-app.route("/api/projects", flowMetricsRouter);
+app.route("/api", flowMetricsRouter);
 app.route("/api/projects", codeHeatmapRouter);
 app.route("/api/tool-usage", toolUsageRouter);
 app.route("/api/projects", projectActivityRouter);

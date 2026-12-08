@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index 91c1d4f..3552055 100644
+index 91c1d4f..846eb7f 100644
 --- a/README.md
 +++ b/README.md
 @@ -16,7 +16,7 @@
@@ -7,12 +7,12 @@ index 91c1d4f..3552055 100644
  The place where a fleet of AI agents and the people steering them plan, claim, coordinate
  and record work. It is an issue tracker and wiki with everything exposed over MCP
 -(<!-- gen-mcp-stats:start -->126 tools across 24 domains<!-- gen-mcp-stats:end -->), so
-+(<!-- gen-mcp-stats:start -->127 tools across 25 domains<!-- gen-mcp-stats:end -->), so
++(<!-- gen-mcp-stats:start -->129 tools across 25 domains<!-- gen-mcp-stats:end -->), so
  the agent files, moves and documents the work itself. It runs as one Cloudflare Worker
  (Hono, D1, KV, R2) in your own account: no servers, no containers, and reachable from any
  machine an agent runs on.
 diff --git a/apps/api/src/index.ts b/apps/api/src/index.ts
-index af84642..4ce9563 100644
+index af84642..6b1a6ac 100644
 --- a/apps/api/src/index.ts
 +++ b/apps/api/src/index.ts
 @@ -47,6 +47,7 @@ import { playbooksRouter } from "./routes/playbooks";
@@ -38,15 +38,26 @@ index af84642..4ce9563 100644
  	)
  		.bind(userId, email, email.split("@")[0], now)
  		.run();
-@@ -285,6 +287,7 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
+@@ -285,6 +287,9 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
  app.use("/api/issue-leases/*", authMiddleware, workspaceMiddleware);
  app.use("/api/tool-usage", authMiddleware, workspaceMiddleware);
  app.use("/api/tool-usage/*", authMiddleware, workspaceMiddleware);
++app.use("/api/flow-metrics", authMiddleware, workspaceMiddleware);
++app.use("/api/flow-metrics/*", authMiddleware, workspaceMiddleware);
 +app.use("/api/admin/*", authMiddleware, workspaceMiddleware);
  app.use("/api/agent-messages/*", authMiddleware, workspaceMiddleware);
  app.use("/api/feedback-sources/*", authMiddleware, workspaceMiddleware);
  // No workspaceMiddleware: the workflow spec is global, not workspace-scoped.
-@@ -343,6 +346,7 @@ app.route("/api/issue-leases", issueLeasesRouter);
+@@ -317,7 +322,7 @@ app.route("/api/workspaces", workspacesRouter);
+ app.route("/api/workspaces", groupsRouter);
+ app.route("/api/workspaces", workspaceProjectsRouter);
+ app.route("/api/projects", projectsRouter);
+-app.route("/api/projects", flowMetricsRouter);
++app.route("/api", flowMetricsRouter);
+ app.route("/api/projects", codeHeatmapRouter);
+ app.route("/api/tool-usage", toolUsageRouter);
+ app.route("/api/projects", projectActivityRouter);
+@@ -343,6 +348,7 @@ app.route("/api/issue-leases", issueLeasesRouter);
  app.route("/api/agent-messages", agentMessagesRouter);
  app.route("/api/workflow", workflowRouter);
  app.route("/api/playbooks", playbooksRouter);
@@ -165,6 +176,168 @@ index 7092def..d1181bd 100644
  	...sprintOperations,
  	...taskStatusOperations,
  	...taskTypeOperations,
+diff --git a/apps/api/src/operations/feedback.ts b/apps/api/src/operations/feedback.ts
+index 6c93320..3cffc01 100644
+--- a/apps/api/src/operations/feedback.ts
++++ b/apps/api/src/operations/feedback.ts
+@@ -5,6 +5,7 @@ import {
+ 	GetFeedbackSourceSchema,
+ 	ListFeedbackSchema,
+ 	ListFeedbackSourcesSchema,
++	ListWorkspaceFeedbackSourcesSchema,
+ 	RevokeFeedbackSourceSchema,
+ 	RotateFeedbackSourceSchema,
+ 	UpdateFeedbackSchema,
+@@ -62,6 +63,19 @@ export const feedbackOperations = [
+ 		input: ListFeedbackSourcesSchema,
+ 		run: (ctx, input) => listFeedbackSources(ctx, input),
+ 	}),
++	defineOperation({
++		...base,
++		id: "list_workspace_feedback_sources",
++		method: "GET",
++		path: "/api/feedback-sources",
++		tier: "read",
++		summary:
++			"Workspace-wide version of list_feedback_sources: every feedback source in the " +
++			"workspace, ordered by project name. Each entry additionally carries its projectId, " +
++			"projectName, totalCount of submitted feedback, and lastSeenAt. Admin/owner only.",
++		input: ListWorkspaceFeedbackSourcesSchema,
++		run: (ctx, input) => listFeedbackSources(ctx, input),
++	}),
+ 	defineOperation({
+ 		...base,
+ 		id: "get_feedback_source",
+diff --git a/apps/api/src/operations/flow-metrics.ts b/apps/api/src/operations/flow-metrics.ts
+index 83aa9c8..2bb237c 100644
+--- a/apps/api/src/operations/flow-metrics.ts
++++ b/apps/api/src/operations/flow-metrics.ts
+@@ -1,5 +1,5 @@
+ import { z } from "zod";
+-import { GetFlowMetricsSchema } from "../schemas/flow-metrics";
++import { GetFlowMetricsSchema, GetWorkspaceFlowMetricsSchema } from "../schemas/flow-metrics";
+ import { getFlowMetrics } from "../services/flow-metrics";
+ import { getIssuesBatch } from "../services/issues";
+ import type { ServiceCtx } from "../services/types";
+@@ -10,7 +10,9 @@ const MAX_AGING_WIP = 50;
+ 
+ type AgingItem = { id: string; status: string; ageSeconds: number };
+ 
+-const FlowMetricsInput = GetFlowMetricsSchema.safeExtend({
++// Shared by the project-scoped and workspace-wide operations: the aging-WIP
++// enrichment inputs (limit/verbose) are identical on both.
++const AgingWipInput = {
+ 	agingWipLimit: z
+ 		.number()
+ 		.int()
+@@ -21,7 +23,44 @@ const FlowMetricsInput = GetFlowMetricsSchema.safeExtend({
+ 	verbose: z.boolean().optional().meta({
+ 		description: "Return the raw response (agingWip as every open item's id and ageSeconds)",
+ 	}),
+-});
++};
++
++const FlowMetricsInput = GetFlowMetricsSchema.safeExtend(AgingWipInput);
++const WorkspaceFlowMetricsInput = GetWorkspaceFlowMetricsSchema.safeExtend(AgingWipInput);
++
++const FLOW_METRICS_KEYWORDS = [
++	"cycle time",
++	"lead time",
++	"throughput",
++	"wip",
++	"cfd",
++	"dora",
++	"velocity",
++	"aging",
++];
++
++const FLOW_METRICS_SUMMARY_BODY =
++	"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), " +
++	"collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human " +
++	"attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, " +
++	"arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth " +
++	"(leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics. " +
++	"Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by " +
++	"cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so " +
++	"flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and " +
++	"bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine " +
++	"0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 " +
++	"weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest " +
++	`${DEFAULT_AGING_WIP} open items as {ref,title,status,ageDays} (agingWipLimit for more, ` +
++	"agingWipTotal for the count); verbose:true returns the raw response.";
++
++function flowMetricsMcpResult(
++	result: { agingWip: AgingItem[] } & Record<string, unknown>,
++	input: { agingWipLimit: number; verbose?: boolean },
++	ctx: ServiceCtx
++) {
++	return input.verbose ? result : oldestAgingWip(ctx, result, input.agingWipLimit);
++}
+ 
+ async function oldestAgingWip(
+ 	ctx: ServiceCtx,
+@@ -60,31 +99,38 @@ export const flowMetricsOperations = [
+ 		path: "/api/projects/:projectId/flow-metrics",
+ 		domain: "flow-metrics",
+ 		tier: "read",
+-		keywords: ["cycle time", "lead time", "throughput", "wip", "cfd", "dora", "velocity", "aging"],
+-		summary:
+-			"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), " +
+-			"collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human " +
+-			"attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, " +
+-			"arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth " +
+-			"(leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics for a project. " +
+-			"Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by " +
+-			"cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so " +
+-			"flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and " +
+-			"bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine " +
+-			"0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 " +
+-			"weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest " +
+-			`${DEFAULT_AGING_WIP} open items as {ref,title,status,ageDays} (agingWipLimit for more, ` +
+-			"agingWipTotal for the count); verbose:true returns the raw response.",
++		keywords: FLOW_METRICS_KEYWORDS,
++		summary: FLOW_METRICS_SUMMARY_BODY + " Scoped to one project.",
+ 		input: FlowMetricsInput,
+ 		run: (ctx, { projectId, since, until, granularity }) =>
+ 			getFlowMetrics(ctx, { projectId, since, until, granularity }),
+-		mcpResult: (result, { agingWipLimit, verbose }, ctx) =>
+-			verbose
+-				? result
+-				: oldestAgingWip(
+-						ctx,
+-						result as { agingWip: AgingItem[] } & Record<string, unknown>,
+-						agingWipLimit
+-					),
++		mcpResult: (result, input, ctx) =>
++			flowMetricsMcpResult(
++				result as { agingWip: AgingItem[] } & Record<string, unknown>,
++				input,
++				ctx
++			),
++	}),
++	defineOperation({
++		id: "get_workspace_flow_metrics",
++		method: "GET",
++		path: "/api/flow-metrics",
++		domain: "flow-metrics",
++		tier: "read",
++		keywords: FLOW_METRICS_KEYWORDS,
++		summary:
++			"Workspace-wide version of get_flow_metrics: the same metrics aggregated " +
++			"across every project visible to the caller (owner/admin see all; everyone " +
++			"else only granted projects) — percentiles and time series are computed " +
++			"over the combined issue set, never merged from per-project aggregates. " +
++			FLOW_METRICS_SUMMARY_BODY,
++		input: WorkspaceFlowMetricsInput,
++		run: (ctx, { since, until, granularity }) => getFlowMetrics(ctx, { since, until, granularity }),
++		mcpResult: (result, input, ctx) =>
++			flowMetricsMcpResult(
++				result as { agingWip: AgingItem[] } & Record<string, unknown>,
++				input,
++				ctx
++			),
+ 	}),
+ ];
 diff --git a/apps/api/src/operations/issues.ts b/apps/api/src/operations/issues.ts
 index 6aac62c..680ae5e 100644
 --- a/apps/api/src/operations/issues.ts
@@ -227,6 +400,21 @@ index 0000000..258db1a
 +		run: (ctx) => getResourceLimits(ctx),
 +	}),
 +];
+diff --git a/apps/api/src/operations/sprints.ts b/apps/api/src/operations/sprints.ts
+index 538e87e..2e95e6b 100644
+--- a/apps/api/src/operations/sprints.ts
++++ b/apps/api/src/operations/sprints.ts
+@@ -31,7 +31,9 @@ export const sprintOperations = [
+ 		method: "GET",
+ 		path: "/api/sprints",
+ 		tier: "read",
+-		summary: "List sprints for a project, ordered by creation date",
++		summary:
++			"List sprints for a project, ordered by creation date. Omit projectId for a " +
++			"workspace-wide list across every project visible to the caller.",
+ 		input: ListSprintsSchema,
+ 		run: (ctx, input) => listSprints(ctx, input),
+ 	}),
 diff --git a/apps/api/src/routes/config.ts b/apps/api/src/routes/config.ts
 index cec8b6a..61f59a7 100644
 --- a/apps/api/src/routes/config.ts
@@ -245,6 +433,18 @@ index cec8b6a..61f59a7 100644
  	const markOverride = c.env.BRAND_MARK?.trim();
  	return c.json(
  		{
+diff --git a/apps/api/src/routes/flow-metrics.ts b/apps/api/src/routes/flow-metrics.ts
+index d6cfb10..454e5ec 100644
+--- a/apps/api/src/routes/flow-metrics.ts
++++ b/apps/api/src/routes/flow-metrics.ts
+@@ -1,4 +1,6 @@
+ import { operationsRouter } from "../operations/define";
+ import { flowMetricsOperations } from "../operations/flow-metrics";
+ 
+-export const flowMetricsRouter = operationsRouter("/api/projects", flowMetricsOperations);
++// Base "/api": the project-scoped op mounts at /projects/:projectId/flow-metrics
++// and the workspace-wide op at /flow-metrics. Mounted at "/api" in index.ts.
++export const flowMetricsRouter = operationsRouter("/api", flowMetricsOperations);
 diff --git a/apps/api/src/routes/mcp.ts b/apps/api/src/routes/mcp.ts
 index 2cdd273..7a3ce34 100644
 --- a/apps/api/src/routes/mcp.ts
@@ -275,6 +475,150 @@ index 0000000..4b4dc8a
 +import { resourceLimitsOperations } from "../operations/resource-limits";
 +
 +export const resourceLimitsRouter = operationsRouter("/api/admin", resourceLimitsOperations);
+diff --git a/apps/api/src/schemas/feedback.ts b/apps/api/src/schemas/feedback.ts
+index 94e582a..45fa8e2 100644
+--- a/apps/api/src/schemas/feedback.ts
++++ b/apps/api/src/schemas/feedback.ts
+@@ -43,6 +43,15 @@ export const ListFeedbackSourcesSchema = z.object({
+ 	projectId: z.string().min(1, "projectId is required"),
+ });
+ 
++// Workspace-wide variant: no project — every source in the workspace.
++// Service-level input: projectId optional; the project route supplies it from
++// the path, the workspace route omits it.
++export const ListWorkspaceFeedbackSourcesSchema = z.object({});
++
++export const ListFeedbackSourcesServiceSchema = z.object({
++	projectId: z.string().min(1).optional(),
++});
++
+ export const GetFeedbackSourceSchema = z.object({
+ 	sourceId: z.string().min(1, "sourceId is required"),
+ });
+diff --git a/apps/api/src/schemas/flow-metrics.ts b/apps/api/src/schemas/flow-metrics.ts
+index 8c5d42e..c9bf7b5 100644
+--- a/apps/api/src/schemas/flow-metrics.ts
++++ b/apps/api/src/schemas/flow-metrics.ts
+@@ -27,53 +27,73 @@ export function flowMetricsDefaultStarts(now: number): { bucketSince: number; wi
+ const MAX_DAY_WINDOW_SECONDS = 366 * DAY;
+ const MAX_WEEK_WINDOW_SECONDS = 5 * 365 * DAY;
+ 
+-export const GetFlowMetricsSchema = z
+-	.object({
+-		projectId: z.string().min(1).meta({ description: "Project UUID" }),
+-		since: z.number().int().nonnegative().optional().meta({
+-			description: "Only issues completed/active at/after this epoch-seconds time",
+-		}),
+-		until: z.number().int().nonnegative().optional().meta({
+-			description: "Only issues completed/active at/before this epoch-seconds time",
+-		}),
+-		granularity: z.enum(["day", "week"]).default("week").meta({
+-			description:
+-				"Throughput bucket granularity, 'day' or 'week' (default 'week'). The window from since to until may span at most 366 days for 'day' and 5 years for 'week', and until must be >= since",
+-		}),
+-	})
+-	.superRefine((data, ctx) => {
+-		if (data.since === undefined && data.until === undefined) return;
+-		const now = Math.floor(Date.now() / 1000);
+-		let effSince: number;
+-		let effUntil: number;
+-		if (data.since !== undefined) {
+-			effSince = data.since;
+-			effUntil = data.until ?? now;
+-			if (effUntil < effSince) {
+-				ctx.addIssue({
+-					code: z.ZodIssueCode.custom,
+-					message: "until must be >= since",
+-					path: ["until"],
+-				});
+-				return;
+-			}
+-		} else {
+-			// `until` only: the service starts from its defaults. An `until` before them
+-			// is valid and just yields empty series (as it always has), so there is no
+-			// ordering error here; only the span from the earliest default start is capped.
+-			const defaults = flowMetricsDefaultStarts(now);
+-			effSince = Math.min(defaults.bucketSince, defaults.wipSince);
+-			effUntil = data.until as number;
+-		}
+-		const maxRange = data.granularity === "day" ? MAX_DAY_WINDOW_SECONDS : MAX_WEEK_WINDOW_SECONDS;
+-		if (effUntil - effSince > maxRange) {
++type FlowMetricsWindow = {
++	since?: number;
++	until?: number;
++	granularity: "day" | "week";
++};
++
++function refineFlowMetricsWindow(data: FlowMetricsWindow, ctx: z.RefinementCtx): void {
++	if (data.since === undefined && data.until === undefined) return;
++	const now = Math.floor(Date.now() / 1000);
++	let effSince: number;
++	let effUntil: number;
++	if (data.since !== undefined) {
++		effSince = data.since;
++		effUntil = data.until ?? now;
++		if (effUntil < effSince) {
+ 			ctx.addIssue({
+ 				code: z.ZodIssueCode.custom,
+-				message:
+-					data.granularity === "day"
+-						? 'Window too large for granularity "day": max 366 days'
+-						: 'Window too large for granularity "week": max 5 years',
+-				path: [data.since !== undefined ? "since" : "until"],
++				message: "until must be >= since",
++				path: ["until"],
+ 			});
++			return;
+ 		}
+-	});
++	} else {
++		// `until` only: the service starts from its defaults. An `until` before them
++		// is valid and just yields empty series (as it always has), so there is no
++		// ordering error here; only the span from the earliest default start is capped.
++		const defaults = flowMetricsDefaultStarts(now);
++		effSince = Math.min(defaults.bucketSince, defaults.wipSince);
++		effUntil = data.until as number;
++	}
++	const maxRange = data.granularity === "day" ? MAX_DAY_WINDOW_SECONDS : MAX_WEEK_WINDOW_SECONDS;
++	if (effUntil - effSince > maxRange) {
++		ctx.addIssue({
++			code: z.ZodIssueCode.custom,
++			message:
++				data.granularity === "day"
++					? 'Window too large for granularity "day": max 366 days'
++					: 'Window too large for granularity "week": max 5 years',
++			path: [data.since !== undefined ? "since" : "until"],
++		});
++	}
++}
++
++const GetFlowMetricsBase = z.object({
++	projectId: z.string().min(1).meta({ description: "Project UUID" }),
++	since: z.number().int().nonnegative().optional().meta({
++		description: "Only issues completed/active at/after this epoch-seconds time",
++	}),
++	until: z.number().int().nonnegative().optional().meta({
++		description: "Only issues completed/active at/before this epoch-seconds time",
++	}),
++	granularity: z.enum(["day", "week"]).default("week").meta({
++		description:
++			"Throughput bucket granularity, 'day' or 'week' (default 'week'). The window from since to until may span at most 366 days for 'day' and 5 years for 'week', and until must be >= since",
++	}),
++});
++
++export const GetFlowMetricsSchema = GetFlowMetricsBase.superRefine(refineFlowMetricsWindow);
++
++// Workspace-wide variant: same window, no project — aggregates across every
++// project visible to the caller. The project-scoped schema above is unchanged.
++export const GetWorkspaceFlowMetricsSchema = GetFlowMetricsBase.omit({
++	projectId: true,
++}).superRefine(refineFlowMetricsWindow);
++
++// Service-level input: the project route supplies projectId from the path, the
++// workspace route omits it. The service branches on its presence.
++export const GetFlowMetricsServiceSchema = GetFlowMetricsBase.extend({
++	projectId: z.string().min(1).optional(),
++}).superRefine(refineFlowMetricsWindow);
 diff --git a/apps/api/src/schemas/issues.ts b/apps/api/src/schemas/issues.ts
 index 0ba6eef..770c4e7 100644
 --- a/apps/api/src/schemas/issues.ts
@@ -348,6 +692,22 @@ index 0000000..5bfc0a2
 +// No input: the endpoint reports the current deployment's resource usage and
 +// the Free-plan limits for those resources.
 +export const GetResourceLimitsSchema = z.object({});
+diff --git a/apps/api/src/schemas/sprints.ts b/apps/api/src/schemas/sprints.ts
+index c250cd7..7d4d590 100644
+--- a/apps/api/src/schemas/sprints.ts
++++ b/apps/api/src/schemas/sprints.ts
+@@ -4,7 +4,10 @@ import { IssueIdOrRefSchema } from "./common";
+ const SprintStatusEnum = z.enum(["planned", "active", "completed"]);
+ 
+ export const ListSprintsSchema = z.object({
+-	projectId: z.string().uuid().meta({ description: "Project UUID" }),
++	projectId: z.string().uuid().optional().meta({
++		description:
++			"Project UUID. Omit for a workspace-wide list across every project visible to the caller.",
++	}),
+ });
+ 
+ export const CreateSprintSchema = z.object({
 diff --git a/apps/api/src/services/access.ts b/apps/api/src/services/access.ts
 index b8d1014..d3e4f6c 100644
 --- a/apps/api/src/services/access.ts
@@ -394,6 +754,238 @@ index b8d1014..d3e4f6c 100644
  /**
   * PROJ-821: of `userIds`, the ones who can currently READ content in `projectId`
   * (`null` = workspace-level, visible to every member). Used when the caller acts on
+diff --git a/apps/api/src/services/feedback-sources.ts b/apps/api/src/services/feedback-sources.ts
+index c33a7cf..05952f8 100644
+--- a/apps/api/src/services/feedback-sources.ts
++++ b/apps/api/src/services/feedback-sources.ts
+@@ -1,7 +1,7 @@
+ import {
+ 	CreateFeedbackSourceSchema,
+ 	GetFeedbackSourceSchema,
+-	ListFeedbackSourcesSchema,
++	ListFeedbackSourcesServiceSchema,
+ 	RevokeFeedbackSourceSchema,
+ 	RotateFeedbackSourceSchema,
+ 	UpdateFeedbackSourceSchema,
+@@ -66,6 +66,22 @@ interface SourceRow {
+ 	revoked_at: number | null;
+ }
+ 
++/** Workspace-wide source view: the project-scoped view plus the project it
++ * belongs to and its feedback totals, so the global grid can group and label
++ * cards without a second round trip per source. */
++export interface WorkspaceFeedbackSourceView extends FeedbackSourceView {
++	projectId: string;
++	projectName: string | null;
++	totalCount: number;
++	lastSeenAt: number;
++}
++
++interface WorkspaceSourceRow extends SourceRow {
++	project_name: string | null;
++	total_count: number;
++	last_seen_at: number | null;
++}
++
+ // Resolve a source scoped to the workspace (404 before any role check). Management
+ // ops take a sourceId; when projectId is also given (REST routes always pass the
+ // URL path's projectId) the source must belong to that project too, so a source
+@@ -135,14 +151,50 @@ export async function createFeedbackSource(
+ export async function listFeedbackSources(
+ 	ctx: ServiceCtx,
+ 	input: unknown
+-): Promise<FeedbackSourceView[]> {
+-	const parsed = ListFeedbackSourcesSchema.safeParse(input);
++): Promise<FeedbackSourceView[] | WorkspaceFeedbackSourceView[]> {
++	const parsed = ListFeedbackSourcesServiceSchema.safeParse(input);
+ 	if (!parsed.success) throw new ValidationError(parsed.error.flatten());
+ 	const { projectId } = parsed.data;
+ 
+-	await requireProjectInWorkspace(ctx, projectId);
+ 	if (!isWorkspaceAdmin(ctx.role)) throw new ForbiddenError("Insufficient permissions");
+ 
++	// Workspace-wide list (no projectId): every source in the workspace, with
++	// its project and feedback totals, ordered by project name. Admin/owner
++	// only, same gate as the project-scoped list.
++	if (!projectId) {
++		const { results } = await ctx.db
++			.prepare(
++				`SELECT s.id, s.project_id, s.token_hash, s.name, s.description, s.is_active,
++           s.allowed_origins, s.created_at, s.revoked_at, p.name AS project_name,
++           COUNT(f.id) AS total_count, MAX(f.created_at) AS last_seen_at
++         FROM feedback_sources s
++         JOIN projects p ON p.id = s.project_id
++         LEFT JOIN feedback f ON f.source_id = s.id
++         WHERE s.workspace_id = ?
++         GROUP BY s.id
++         ORDER BY p.name ASC, s.created_at DESC`
++			)
++			.bind(ctx.workspaceId)
++			.all<WorkspaceSourceRow>();
++
++		return (results ?? []).map((r) => ({
++			id: r.id,
++			projectId: r.project_id,
++			projectName: r.project_name,
++			name: r.name,
++			description: r.description,
++			isActive: r.is_active === 1,
++			allowedOrigins: parseAllowedOrigins(r.allowed_origins),
++			tokenPreview: `${r.token_hash.slice(0, 12)}…`,
++			createdAt: r.created_at,
++			revokedAt: r.revoked_at,
++			totalCount: r.total_count,
++			lastSeenAt: r.last_seen_at ?? 0,
++		}));
++	}
++
++	await requireProjectInWorkspace(ctx, projectId);
++
+ 	const { results } = await ctx.db
+ 		.prepare(
+ 			`SELECT id, token_hash, name, description, is_active, allowed_origins, created_at, revoked_at
+diff --git a/apps/api/src/services/flow-metrics.ts b/apps/api/src/services/flow-metrics.ts
+index 24b627e..fff5790 100644
+--- a/apps/api/src/services/flow-metrics.ts
++++ b/apps/api/src/services/flow-metrics.ts
+@@ -14,10 +14,10 @@ import {
+ } from "drizzle-orm";
+ import {
+ 	flowMetricsDefaultStarts,
+-	GetFlowMetricsSchema,
++	GetFlowMetricsServiceSchema,
+ 	mondayAtOrBefore,
+ } from "../schemas/flow-metrics";
+-import { effectiveProjectRole, isWorkspaceAdmin } from "./access";
++import { effectiveProjectRole, isWorkspaceAdmin, visibleProjectPredicate } from "./access";
+ import { SESSION_TTL_SECONDS } from "./agent-identity";
+ import { NotFoundError, ValidationError } from "./errors";
+ import type { ServiceCtx } from "./types";
+@@ -498,10 +498,13 @@ interface FactoryHealth {
+ // PROJ-866: the four factory-health counts and the CFD's done-before-window count are
+ // independent scalar COUNT(*)s, so they run as subqueries of one statement (anchored on
+ // the project row) instead of five round trips that each fetched every matching row.
++// projectId null = workspace-wide: the issue joins filter by the caller's visible
++// projects (undefined = owner/admin, no filter) and the anchor is any project row in
++// the workspace (a workspace with no projects yields zero counts).
+ async function fetchWindowCounts(
+ 	orm: ReturnType<typeof drizzle>,
+ 	ctx: ServiceCtx,
+-	projectId: string,
++	projectId: string | null,
+ 	opts: Readonly<{
+ 		since: number;
+ 		until: number;
+@@ -510,8 +513,17 @@ async function fetchWindowCounts(
+ 	}>
+ ): Promise<FactoryHealth & { doneBeforeWindow: number }> {
+ 	const { since, until } = opts;
++	const issueProjectFilter: SQL | undefined = projectId
++		? eq(schema.issues.projectId, projectId)
++		: visibleProjectPredicate(ctx, schema.issues.projectId);
++	const wipCapProjectFilter: SQL | undefined = projectId
++		? eq(schema.wipCapDenials.projectId, projectId)
++		: visibleProjectPredicate(ctx, schema.wipCapDenials.projectId);
+ 	const countOf = (query: SQLWrapper) => sql<number>`(${query})`;
+ 	const count = sql<number>`count(*)`;
++	const anchor = projectId
++		? and(eq(schema.projects.id, projectId), eq(schema.projects.workspaceId, ctx.workspaceId))
++		: eq(schema.projects.workspaceId, ctx.workspaceId);
+ 	const row = await orm
+ 		.select({
+ 			leaseExpiries: countOf(
+@@ -522,7 +534,7 @@ async function fetchWindowCounts(
+ 					.where(
+ 						and(
+ 							eq(schema.issueLeases.workspaceId, ctx.workspaceId),
+-							eq(schema.issues.projectId, projectId),
++							issueProjectFilter,
+ 							eq(schema.issueLeases.releaseReason, "expired"),
+ 							gte(schema.issueLeases.releasedAt, since),
+ 							lte(schema.issueLeases.releasedAt, until)
+@@ -541,7 +553,7 @@ async function fetchWindowCounts(
+ 					.where(
+ 						and(
+ 							eq(schema.issueFileClaims.workspaceId, ctx.workspaceId),
+-							eq(schema.issues.projectId, projectId),
++							issueProjectFilter,
+ 							isNotNull(schema.issueFileClaims.agentId),
+ 							or(
+ 								and(
+@@ -571,7 +583,7 @@ async function fetchWindowCounts(
+ 					.where(
+ 						and(
+ 							eq(schema.issueGateRejections.workspaceId, ctx.workspaceId),
+-							eq(schema.issues.projectId, projectId),
++							issueProjectFilter,
+ 							gte(schema.issueGateRejections.occurredAt, since),
+ 							lte(schema.issueGateRejections.occurredAt, until)
+ 						)
+@@ -586,7 +598,7 @@ async function fetchWindowCounts(
+ 					.where(
+ 						and(
+ 							eq(schema.wipCapDenials.workspaceId, ctx.workspaceId),
+-							eq(schema.wipCapDenials.projectId, projectId),
++							wipCapProjectFilter,
+ 							gte(schema.wipCapDenials.occurredAt, since),
+ 							lte(schema.wipCapDenials.occurredAt, until)
+ 						)
+@@ -602,7 +614,7 @@ async function fetchWindowCounts(
+ 								.where(
+ 									and(
+ 										eq(schema.issues.workspaceId, ctx.workspaceId),
+-										eq(schema.issues.projectId, projectId),
++										issueProjectFilter,
+ 										lte(schema.issues.createdAt, opts.createdUntil),
+ 										sql`${schema.issues.doneAt} < ${opts.doneBefore}`
+ 									)
+@@ -610,7 +622,8 @@ async function fetchWindowCounts(
+ 						),
+ 		})
+ 		.from(schema.projects)
+-		.where(and(eq(schema.projects.id, projectId), eq(schema.projects.workspaceId, ctx.workspaceId)))
++		.where(anchor)
++		.limit(1)
+ 		.get();
+ 
+ 	return {
+@@ -623,11 +636,14 @@ async function fetchWindowCounts(
+ }
+ 
+ export async function getFlowMetrics(ctx: ServiceCtx, raw: unknown) {
+-	const result = GetFlowMetricsSchema.safeParse(raw);
++	const result = GetFlowMetricsServiceSchema.safeParse(raw);
+ 	if (!result.success) throw new ValidationError(result.error.flatten());
+ 	const { projectId, since, until, granularity } = result.data;
+ 
+-	await assertProjectExists(ctx, projectId);
++	// projectId present = one project (existence + grant checked as before).
++	// projectId absent = workspace-wide aggregate over every project visible
++	// to the caller — never a silent fallback to one project.
++	if (projectId) await assertProjectExists(ctx, projectId);
+ 
+ 	const orm = drizzle(ctx.db, { schema });
+ 	const now = Math.floor(Date.now() / 1000);
+@@ -662,7 +678,9 @@ export async function getFlowMetrics(ctx: ServiceCtx, raw: unknown) {
+ 		(doneBefore === undefined || i.doneAt === null || i.doneAt >= doneBefore);
+ 	const projectScope = and(
+ 		eq(schema.issues.workspaceId, ctx.workspaceId),
+-		eq(schema.issues.projectId, projectId)
++		projectId
++			? eq(schema.issues.projectId, projectId)
++			: visibleProjectPredicate(ctx, schema.issues.projectId)
+ 	);
+ 
+ 	const loaded = await orm
+@@ -731,7 +749,7 @@ export async function getFlowMetrics(ctx: ServiceCtx, raw: unknown) {
+ 			.get(),
+ 		// PROJ-334: same window as the throughput/CFD/etc. buckets below — the "selected
+ 		// window" the tile row is scoped to.
+-		fetchWindowCounts(orm, ctx, projectId, {
++		fetchWindowCounts(orm, ctx, projectId ?? null, {
+ 			since: throughputSince,
+ 			until: throughputUntil,
+ 			doneBefore,
 diff --git a/apps/api/src/services/issues.ts b/apps/api/src/services/issues.ts
 index e9c9230..7596340 100644
 --- a/apps/api/src/services/issues.ts
@@ -1154,6 +1746,52 @@ index 0000000..7020636
 +		],
 +	};
 +}
+diff --git a/apps/api/src/services/sprints.ts b/apps/api/src/services/sprints.ts
+index 45e3307..7f0691c 100644
+--- a/apps/api/src/services/sprints.ts
++++ b/apps/api/src/services/sprints.ts
+@@ -8,7 +8,12 @@ import {
+ 	MoveIssuesToSprintSchema,
+ 	UpdateSprintSchema,
+ } from "../schemas/sprints";
+-import { canWriteProject, effectiveProjectRole, isWorkspaceAdmin } from "./access";
++import {
++	canWriteProject,
++	effectiveProjectRole,
++	isWorkspaceAdmin,
++	visibleProjectPredicate,
++} from "./access";
+ import { ForbiddenError, NotFoundError, ValidationError } from "./errors";
+ import { resolveIssueIdsParam, workspaceScopeNoIndex } from "./issue-ref";
+ import { inChunks } from "./sql";
+@@ -35,12 +40,26 @@ export async function listSprints(ctx: ServiceCtx, raw: unknown) {
+ 	if (!result.success) throw new ValidationError(result.error.flatten());
+ 	const { projectId } = result.data;
+ 
++	const orm = drizzle(ctx.db, { schema });
++
++	// Workspace-wide list (no projectId): every sprint in the projects the
++	// caller can see — owner/admin see all, everyone else only granted ones.
++	// Never silently falls back to a single project.
++	if (!projectId) {
++		const visible = visibleProjectPredicate(ctx, schema.sprints.projectId);
++		const items = await orm
++			.select()
++			.from(schema.sprints)
++			.where(and(eq(schema.sprints.workspaceId, ctx.workspaceId), visible))
++			.orderBy(asc(schema.sprints.createdAt));
++		return { items };
++	}
++
+ 	// A member without a grant on this project sees no sprints (existence hidden).
+ 	if (!isWorkspaceAdmin(ctx.role) && (await effectiveProjectRole(ctx, projectId)) === null) {
+ 		return { items: [] };
+ 	}
+ 
+-	const orm = drizzle(ctx.db, { schema });
+ 	const items = await orm
+ 		.select()
+ 		.from(schema.sprints)
 diff --git a/apps/api/src/services/workspaces.ts b/apps/api/src/services/workspaces.ts
 index cff9e0e..8f831f6 100644
 --- a/apps/api/src/services/workspaces.ts
@@ -1280,6 +1918,228 @@ index 98ffe35..78bf74a 100644
  	});
  
  	it("keeps an astral-plane leading character intact instead of splitting its surrogate pair", () => {
+diff --git a/apps/api/src/test/feedback-sources-lookup.test.ts b/apps/api/src/test/feedback-sources-lookup.test.ts
+index 2760c88..76c4e6e 100644
+--- a/apps/api/src/test/feedback-sources-lookup.test.ts
++++ b/apps/api/src/test/feedback-sources-lookup.test.ts
+@@ -1,6 +1,6 @@
+-import { SELF } from "cloudflare:test";
++import { env, SELF } from "cloudflare:test";
+ import { describe, expect, it } from "vitest";
+-import { authHeaders, seedProjectFixture } from "./helpers";
++import { authHeaders, seedProject, seedProjectFixture } from "./helpers";
+ 
+ async function createSource(f: Readonly<{ projectId: string; token: string; slug: string }>) {
+ 	const res = await SELF.fetch(`http://localhost/api/projects/${f.projectId}/feedback-sources`, {
+@@ -12,6 +12,24 @@ async function createSource(f: Readonly<{ projectId: string; token: string; slug
+ 	return id;
+ }
+ 
++async function seedFeedbackRow(
++	sourceId: string,
++	workspaceId: string,
++	projectId: string,
++	opts: Readonly<{ createdAt?: number }> = {}
++): Promise<string> {
++	const id = crypto.randomUUID();
++	const createdAt = opts.createdAt ?? Math.floor(Date.now() / 1000);
++	await env.DB.prepare(
++		`INSERT INTO feedback
++       (id, source_id, workspace_id, project_id, rating, rating_scale, body, app_version, status, created_at)
++     VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, 'new', ?)`
++	)
++		.bind(id, sourceId, workspaceId, projectId, createdAt)
++		.run();
++	return id;
++}
++
+ describe("GET /api/feedback-sources/:sourceId (PROJ-724)", () => {
+ 	it("returns the source including projectId", async () => {
+ 		const f = await seedProjectFixture({ role: "owner" });
+@@ -46,3 +64,54 @@ describe("GET /api/feedback-sources/:sourceId (PROJ-724)", () => {
+ 		expect(res.status).toBe(404);
+ 	});
+ });
++
++describe("GET /api/feedback-sources (workspace-wide, PROJ-724 follow-up)", () => {
++	it("lists sources across all projects with project labels, totals, and last-seen", async () => {
++		const f = await seedProjectFixture({ role: "owner" });
++		const otherProject = await seedProject(f.workspaceId, "OTH");
++		const sourceA = await createSource(f);
++		const sourceB = await createSource({
++			projectId: otherProject.id,
++			token: f.token,
++			slug: f.slug,
++		});
++		// Source A: two feedback rows (latest at createdAt 200); source B: one row.
++		const now = Math.floor(Date.now() / 1000);
++		await seedFeedbackRow(sourceA, f.workspaceId, f.projectId, { createdAt: 100 });
++		await seedFeedbackRow(sourceA, f.workspaceId, f.projectId, { createdAt: 200 });
++		await seedFeedbackRow(sourceB, f.workspaceId, otherProject.id, { createdAt: now });
++
++		const res = await SELF.fetch("http://localhost/api/feedback-sources", {
++			headers: authHeaders(f.token, f.slug),
++		});
++		expect(res.status).toBe(200);
++		const body = (await res.json()) as Array<{
++			id: string;
++			name: string;
++			projectId: string;
++			projectName: string;
++			totalCount: number;
++			lastSeenAt: number;
++		}>;
++		expect(body).toHaveLength(2);
++		const byId = new Map(body.map((s) => [s.id, s]));
++		const a = byId.get(sourceA)!;
++		expect(a.projectId).toBe(f.projectId);
++		expect(a.projectName).toBe("Test Project");
++		expect(a.totalCount).toBe(2);
++		expect(a.lastSeenAt).toBe(200);
++		const b = byId.get(sourceB)!;
++		expect(b.projectId).toBe(otherProject.id);
++		expect(b.projectName).toBe("Test Project");
++		expect(b.totalCount).toBe(1);
++		expect(b.lastSeenAt).toBe(now);
++	});
++
++	it("rejects non-admins (same admin-only gate as the scoped list)", async () => {
++		const member = await seedProjectFixture({ role: "member" });
++		const res = await SELF.fetch("http://localhost/api/feedback-sources", {
++			headers: authHeaders(member.token, member.slug),
++		});
++		expect(res.status).toBe(403);
++	});
++});
+diff --git a/apps/api/src/test/flow-metrics.test.ts b/apps/api/src/test/flow-metrics.test.ts
+index 4803047..2cc8d9b 100644
+--- a/apps/api/src/test/flow-metrics.test.ts
++++ b/apps/api/src/test/flow-metrics.test.ts
+@@ -6,6 +6,7 @@ import {
+ 	type JsonRpcResult,
+ 	seedComment,
+ 	seedIssue as seedIssueNow,
++	seedProject,
+ 	seedProjectFixture,
+ 	seedTaskType,
+ 	toolError,
+@@ -1036,3 +1037,116 @@ describe("Factory health tiles (PROJ-334)", () => {
+ 		});
+ 	});
+ });
++
++describe("Workspace flow metrics (global, no projectId)", () => {
++	let token: string;
++	let slug: string;
++	let workspaceId: string;
++	let projectId: string;
++	let userId: string;
++
++	beforeEach(async () => {
++		({ token, slug, workspaceId, userId, projectId } = await seedProjectFixture({ role: "owner" }));
++	});
++
++	async function stampFlowTimestamps(
++		id: string,
++		{ readyAt, claimedAt, doneAt }: { readyAt?: number; claimedAt?: number; doneAt?: number }
++	) {
++		await env.DB.prepare("UPDATE issues SET ready_at = ?, claimed_at = ?, done_at = ? WHERE id = ?")
++			.bind(readyAt ?? null, claimedAt ?? null, doneAt ?? null, id)
++			.run();
++	}
++
++	async function getWorkspaceFlowMetrics(): Promise<FlowMetrics> {
++		const res = await SELF.fetch("http://localhost/api/flow-metrics", {
++			headers: authHeaders(token, slug),
++		});
++		expect(res.status).toBe(200);
++		return (await res.json()) as FlowMetrics;
++	}
++
++	it("aggregates lead/cycle time and throughput across all projects", async () => {
++		const now = Math.floor(Date.now() / 1000);
++		const otherProject = await seedProject(workspaceId, "OTH");
++
++		const first = await seedIssue(workspaceId, projectId, userId, { title: "Done in A" });
++		await stampFlowTimestamps(first.id, {
++			readyAt: now - 500,
++			claimedAt: now - 400,
++			doneAt: now,
++		});
++		const second = await seedIssue(workspaceId, otherProject.id, userId, { title: "Done in B" });
++		await stampFlowTimestamps(second.id, {
++			readyAt: now - 300,
++			claimedAt: now - 200,
++			doneAt: now,
++		});
++
++		const metrics = await getWorkspaceFlowMetrics();
++		expect(metrics.leadTime.count).toBe(2);
++		expect(metrics.leadTime.avg).toBeCloseTo((500 + 300) / 2, 0);
++		expect(metrics.cycleTime.count).toBe(2);
++		expect(metrics.cycleTime.avg).toBeCloseTo((400 + 200) / 2, 0);
++		const throughputTotal = metrics.throughputOverTime.reduce((sum, b) => sum + b.count, 0);
++		expect(throughputTotal).toBe(2);
++
++		// The scoped endpoint is unchanged: one project only.
++		const scopedRes = await SELF.fetch(`http://localhost/api/projects/${projectId}/flow-metrics`, {
++			headers: authHeaders(token, slug),
++		});
++		const scoped = (await scopedRes.json()) as FlowMetrics;
++		expect(scoped.leadTime.count).toBe(1);
++		expect(scoped.leadTime.avg).toBeCloseTo(500, 0);
++	});
++
++	it("hides ungranted projects for a member", async () => {
++		const now = Math.floor(Date.now() / 1000);
++		const member = await seedProjectFixture({ role: "member" });
++		const otherProject = await seedProject(member.workspaceId, "OTH");
++
++		const visible = await seedIssue(member.workspaceId, member.projectId, member.userId, {
++			title: "Visible",
++		});
++		await stampFlowTimestamps(visible.id, {
++			readyAt: now - 500,
++			claimedAt: now - 400,
++			doneAt: now,
++		});
++		const hidden = await seedIssue(member.workspaceId, otherProject.id, member.userId, {
++			title: "Hidden",
++		});
++		await stampFlowTimestamps(hidden.id, {
++			readyAt: now - 300,
++			claimedAt: now - 200,
++			doneAt: now,
++		});
++
++		const res = await SELF.fetch("http://localhost/api/flow-metrics", {
++			headers: authHeaders(member.token, member.slug),
++		});
++		expect(res.status).toBe(200);
++		const metrics = (await res.json()) as FlowMetrics;
++		expect(metrics.leadTime.count).toBe(1);
++		expect(metrics.leadTime.avg).toBeCloseTo(500, 0);
++	});
++
++	it("MCP get_workspace_flow_metrics matches REST", async () => {
++		const restBody = await getWorkspaceFlowMetrics();
++
++		const mcpRes = await SELF.fetch(`http://localhost/mcp/${workspaceId}`, {
++			method: "POST",
++			headers: authHeaders(token, slug),
++			body: JSON.stringify({
++				jsonrpc: "2.0",
++				id: 1,
++				method: "tools/call",
++				params: { name: "get_workspace_flow_metrics", arguments: { verbose: true } },
++			}),
++		});
++		const mcpJson = (await mcpRes.json()) as JsonRpcResult<{ content: Array<{ text: string }> }>;
++		const mcpBody = JSON.parse(mcpJson.result.content[0].text);
++
++		expect(mcpBody).toEqual(restBody);
++	});
++});
 diff --git a/apps/api/src/test/helpers.ts b/apps/api/src/test/helpers.ts
 index 22b2034..bb916b2 100644
 --- a/apps/api/src/test/helpers.ts
@@ -2047,8 +2907,70 @@ index 0000000..a847783
 +		expect(viewerRes.status).toBe(403);
 +	});
 +});
+diff --git a/apps/api/src/test/sprints.test.ts b/apps/api/src/test/sprints.test.ts
+index 609e6ef..17e4f92 100644
+--- a/apps/api/src/test/sprints.test.ts
++++ b/apps/api/src/test/sprints.test.ts
+@@ -472,4 +472,57 @@ describe("Sprints role guards", () => {
+ 		});
+ 		expect(moveRes.status).toBe(403);
+ 	});
++
++	describe("workspace-wide list (no projectId)", () => {
++		async function insertSprint(
++			wsId: string,
++			projId: string,
++			name: string
++		): Promise<{ id: string }> {
++			const id = crypto.randomUUID();
++			const now = Math.floor(Date.now() / 1000);
++			await env.DB.prepare(
++				`INSERT INTO sprints (id, workspace_id, project_id, name, goal, status, start_date, end_date, created_at, updated_at)
++				 VALUES (?, ?, ?, ?, NULL, 'planned', NULL, NULL, ?, ?)`
++			)
++				.bind(id, wsId, projId, name, now, now)
++				.run();
++			return { id };
++		}
++
++		it("GET /api/sprints without projectId lists sprints across all projects", async () => {
++			const owner = await seedProjectFixture({ role: "owner" });
++			const otherProject = await seedProject(owner.workspaceId, "OTH");
++			await insertSprint(owner.workspaceId, owner.projectId, "Sprint A");
++			await insertSprint(owner.workspaceId, otherProject.id, "Sprint B");
++
++			const res = await SELF.fetch("http://localhost/api/sprints", {
++				headers: authHeaders(owner.token, owner.slug),
++			});
++			expect(res.status).toBe(200);
++			const body = (await res.json()) as { items: Array<Record<string, unknown>> };
++			expect(body.items).toHaveLength(2);
++			expect(body.items.map((s) => s.name).sort()).toEqual(["Sprint A", "Sprint B"]);
++			expect(body.items.map((s) => s.projectId).sort()).toEqual(
++				[owner.projectId, otherProject.id].sort()
++			);
++		});
++
++		it("GET /api/sprints without projectId hides ungranted projects for a member", async () => {
++			// The fixture member (default role) holds a grant on projectId only.
++			const member = await seedProjectFixture({ role: "member" });
++			const otherProject = await seedProject(member.workspaceId, "OTH");
++			await insertSprint(member.workspaceId, member.projectId, "Visible sprint");
++			await insertSprint(member.workspaceId, otherProject.id, "Hidden sprint");
++
++			const res = await SELF.fetch("http://localhost/api/sprints", {
++				headers: authHeaders(member.token, member.slug),
++			});
++			expect(res.status).toBe(200);
++			const body = (await res.json()) as { items: Array<Record<string, unknown>> };
++			expect(body.items).toHaveLength(1);
++			expect(body.items[0].name).toBe("Visible sprint");
++			expect(body.items[0].projectId).toBe(member.projectId);
++		});
++	});
+ });
 diff --git a/apps/docs/src/content/docs/agents/tool-catalog.md b/apps/docs/src/content/docs/agents/tool-catalog.md
-index dc0ba5a..7e820f5 100644
+index dc0ba5a..2b75645 100644
 --- a/apps/docs/src/content/docs/agents/tool-catalog.md
 +++ b/apps/docs/src/content/docs/agents/tool-catalog.md
 @@ -12,7 +12,7 @@ running server.
@@ -2056,7 +2978,7 @@ index dc0ba5a..7e820f5 100644
  <!-- gen-mcp-catalog:start - generated block; run `pnpm --filter @projektor/api gen:catalog` to refresh -->
  
 -**126 tools across 24 domains.**
-+**127 tools across 25 domains.**
++**129 tools across 25 domains.**
  
  ## Coordination
  
@@ -2069,7 +2991,34 @@ index dc0ba5a..7e820f5 100644
  | `delete_project` | Delete a project and all its issues (owner only) | destructive |
  
  ### Project activity (`project-activity`)
-@@ -264,4 +264,10 @@ running server.
+@@ -224,7 +224,7 @@ running server.
+ 
+ | Tool | Description | Kind |
+ |------|-------------|------|
+-| `list_sprints` | List sprints for a project, ordered by creation date | read-only |
++| `list_sprints` | List sprints for a project, ordered by creation date. Omit projectId for a workspace-wide list across every project visible to the caller. | read-only |
+ | `get_sprint` | Get a sprint by ID | read-only |
+ | `create_sprint` | Create a new sprint in a project | write |
+ | `update_sprint` | Update sprint fields — name, goal, status, start/end dates | write |
+@@ -238,6 +238,7 @@ running server.
+ |------|-------------|------|
+ | `create_feedback_source` | Create a feedback source for a project. A source is a named, independently-credentialed feedback collection point (e.g. 'Onboarding survey', 'In-app NPS widget') that end-user feedback is submitted against. Returns a raw token that must be embedded in the user's own product code (a form or widget that POSTs to /api/feedback/submit with 'Authorization: Bearer <token>'). The raw token is shown exactly once and cannot be retrieved later — relay it to the user immediately. Admin/owner only. Optionally restrict browser callers with allowedOrigins (a list of allowed CORS origins); omit it for server-to-server callers. | write |
+ | `list_feedback_sources` | List a project's feedback sources. Each entry includes id, name, description, whether it is active, its allowed origins, a truncated token preview (never the raw token), and created/revoked timestamps. Admin/owner only. | read-only |
++| `list_workspace_feedback_sources` | Workspace-wide version of list_feedback_sources: every feedback source in the workspace, ordered by project name. Each entry additionally carries its projectId, projectName, totalCount of submitted feedback, and lastSeenAt. Admin/owner only. | read-only |
+ | `get_feedback_source` | Look up a single feedback source by id, including its projectId. Workspace-scoped: a sourceId from another workspace 404s. Any workspace member can read. | read-only |
+ | `update_feedback_source` | Update a feedback source's name, description, or active state. Setting isActive to false is a kill switch: submissions against the source's token are immediately rejected (this is reversible — set it back to true to resume; contrast with revoke_feedback_source, which is permanent). Admin/owner only. | write |
+ | `rotate_feedback_source_token` | Generate a new token for a feedback source. Returns the new raw token once; the old token stops working immediately. The source's identity (id), name, description, and all its historical feedback are preserved — use this when a token has leaked or needs periodic rotation. Relay the new token to the user so they can update their product code. Admin/owner only. | destructive |
+@@ -250,7 +251,8 @@ running server.
+ 
+ | Tool | Description | Kind |
+ |------|-------------|------|
+-| `get_flow_metrics` | Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics for a project. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest 10 open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response. | read-only |
++| `get_flow_metrics` | Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest 10 open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response. Scoped to one project. | read-only |
++| `get_workspace_flow_metrics` | Workspace-wide version of get_flow_metrics: the same metrics aggregated across every project visible to the caller (owner/admin see all; everyone else only granted projects) — percentiles and time series are computed over the combined issue set, never merged from per-project aggregates. Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest 10 open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response. | read-only |
+ 
+ ### Code heatmap (`code-heatmap`)
+ 
+@@ -264,4 +266,10 @@ running server.
  |------|-------------|------|
  | `get_tool_usage` | MCP tool-call telemetry for this workspace: per tool, the calls, error results (with counts per error code), average server latency and total/average response bytes (a proxy for the tokens agents spend reading results), sorted by bytes. Counted from the start of a UTC day; defaults to the last 7 days. Use it to find the tools whose results cost agents the most. Returns available:false when the deployment has not configured reading usage back from Analytics Engine. | read-only |
  
@@ -2081,18 +3030,18 @@ index dc0ba5a..7e820f5 100644
 +
  <!-- gen-mcp-catalog:end -->
 diff --git a/apps/docs/src/generated/mcp-stats.json b/apps/docs/src/generated/mcp-stats.json
-index 7b7206b..1f39ebc 100644
+index 7b7206b..d0f34e0 100644
 --- a/apps/docs/src/generated/mcp-stats.json
 +++ b/apps/docs/src/generated/mcp-stats.json
 @@ -1,4 +1,4 @@
  {
 -	"tools": 126,
 -	"domains": 24
-+	"tools": 127,
++	"tools": 129,
 +	"domains": 25
  }
 diff --git a/apps/docs/src/generated/openapi.json b/apps/docs/src/generated/openapi.json
-index aa8a420..1ab4e74 100644
+index aa8a420..7f12f61 100644
 --- a/apps/docs/src/generated/openapi.json
 +++ b/apps/docs/src/generated/openapi.json
 @@ -16,6 +16,58 @@
@@ -2154,7 +3103,177 @@ index aa8a420..1ab4e74 100644
  		"/api/agent-messages": {
  			"post": {
  				"operationId": "post_message",
-@@ -2268,7 +2320,20 @@
+@@ -1064,6 +1116,56 @@
+ 				]
+ 			}
+ 		},
++		"/api/feedback-sources": {
++			"get": {
++				"operationId": "list_workspace_feedback_sources",
++				"tags": [
++					"feedback"
++				],
++				"summary": "Workspace-wide version of list_feedback_sources",
++				"description": "Workspace-wide version of list_feedback_sources: every feedback source in the workspace, ordered by project name. Each entry additionally carries its projectId, projectName, totalCount of submitted feedback, and lastSeenAt. Admin/owner only.",
++				"parameters": [
++					{
++						"$ref": "#/components/parameters/WorkspaceSlug"
++					}
++				],
++				"responses": {
++					"200": {
++						"description": "OK",
++						"content": {
++							"application/json": {
++								"schema": {}
++							}
++						}
++					},
++					"400": {
++						"$ref": "#/components/responses/Error"
++					},
++					"401": {
++						"$ref": "#/components/responses/Error"
++					},
++					"403": {
++						"$ref": "#/components/responses/Error"
++					},
++					"404": {
++						"$ref": "#/components/responses/Error"
++					},
++					"409": {
++						"$ref": "#/components/responses/Error"
++					}
++				},
++				"x-tier": "read",
++				"x-keywords": [
++					"feedback",
++					"survey",
++					"nps",
++					"rating",
++					"widget",
++					"user research",
++					"triage"
++				]
++			}
++		},
+ 		"/api/feedback-sources/{sourceId}": {
+ 			"get": {
+ 				"operationId": "get_feedback_source",
+@@ -1666,6 +1768,112 @@
+ 				]
+ 			}
+ 		},
++		"/api/flow-metrics": {
++			"get": {
++				"operationId": "get_workspace_flow_metrics",
++				"tags": [
++					"flow-metrics"
++				],
++				"summary": "Workspace-wide version of get_flow_metrics",
++				"description": "Workspace-wide version of get_flow_metrics: the same metrics aggregated across every project visible to the caller (owner/admin see all; everyone else only granted projects) — percentiles and time series are computed over the combined issue set, never merged from per-project aggregates. Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest 10 open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response.",
++				"parameters": [
++					{
++						"$ref": "#/components/parameters/WorkspaceSlug"
++					},
++					{
++						"name": "since",
++						"in": "query",
++						"required": false,
++						"description": "Only issues completed/active at/after this epoch-seconds time",
++						"schema": {
++							"type": "integer",
++							"minimum": 0
++						}
++					},
++					{
++						"name": "until",
++						"in": "query",
++						"required": false,
++						"description": "Only issues completed/active at/before this epoch-seconds time",
++						"schema": {
++							"type": "integer",
++							"minimum": 0
++						}
++					},
++					{
++						"name": "granularity",
++						"in": "query",
++						"required": false,
++						"description": "Throughput bucket granularity, 'day' or 'week' (default 'week'). The window from since to until may span at most 366 days for 'day' and 5 years for 'week', and until must be >= since",
++						"schema": {
++							"default": "week",
++							"type": "string",
++							"enum": [
++								"day",
++								"week"
++							]
++						}
++					},
++					{
++						"name": "agingWipLimit",
++						"in": "query",
++						"required": false,
++						"description": "How many of the oldest open items agingWip lists (1-50)",
++						"schema": {
++							"default": 10,
++							"type": "integer",
++							"minimum": 1,
++							"maximum": 50
++						}
++					},
++					{
++						"name": "verbose",
++						"in": "query",
++						"required": false,
++						"description": "Return the raw response (agingWip as every open item's id and ageSeconds)",
++						"schema": {
++							"type": "boolean"
++						}
++					}
++				],
++				"responses": {
++					"200": {
++						"description": "OK",
++						"content": {
++							"application/json": {
++								"schema": {}
++							}
++						}
++					},
++					"400": {
++						"$ref": "#/components/responses/Error"
++					},
++					"401": {
++						"$ref": "#/components/responses/Error"
++					},
++					"403": {
++						"$ref": "#/components/responses/Error"
++					},
++					"404": {
++						"$ref": "#/components/responses/Error"
++					},
++					"409": {
++						"$ref": "#/components/responses/Error"
++					}
++				},
++				"x-tier": "read",
++				"x-keywords": [
++					"cycle time",
++					"lead time",
++					"throughput",
++					"wip",
++					"cfd",
++					"dora",
++					"velocity",
++					"aging"
++				]
++			}
++		},
+ 		"/api/issue-leases": {
+ 			"get": {
+ 				"operationId": "list_issue_leases",
+@@ -2268,7 +2476,20 @@
  										]
  									},
  									"assigneeId": {
@@ -2176,7 +3295,7 @@ index aa8a420..1ab4e74 100644
  										"type": "string",
  										"format": "uuid"
  									},
-@@ -2670,7 +2735,20 @@
+@@ -2670,7 +2891,20 @@
  													]
  												},
  												"assigneeId": {
@@ -2198,7 +3317,7 @@ index aa8a420..1ab4e74 100644
  													"type": "string",
  													"format": "uuid"
  												},
-@@ -3472,6 +3550,22 @@
+@@ -3472,6 +3706,22 @@
  										],
  										"format": "uuid"
  									},
@@ -2221,7 +3340,7 @@ index aa8a420..1ab4e74 100644
  									"labels": {
  										"maxItems": 20,
  										"type": "array",
-@@ -4663,6 +4757,11 @@
+@@ -4663,6 +4913,11 @@
  										],
  										"minimum": 1,
  										"maximum": 100
@@ -2233,7 +3352,7 @@ index aa8a420..1ab4e74 100644
  									}
  								},
  								"required": [
-@@ -4772,8 +4871,8 @@
+@@ -4772,8 +5027,8 @@
  				"tags": [
  					"projects"
  				],
@@ -2244,7 +3363,7 @@ index aa8a420..1ab4e74 100644
  				"parameters": [
  					{
  						"name": "id",
-@@ -4822,6 +4921,14 @@
+@@ -4822,6 +5077,14 @@
  										"minimum": 1,
  										"maximum": 100
  									},
@@ -2259,13 +3378,42 @@ index aa8a420..1ab4e74 100644
  									"archived": {
  										"description": "Archive (true) or unarchive (false)",
  										"type": "boolean"
+@@ -5756,7 +6019,7 @@
+ 					"flow-metrics"
+ 				],
+ 				"summary": "Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowE…",
+-				"description": "Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics for a project. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest 10 open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response.",
++				"description": "Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (humanInterventions, autonomyRatio, flowEfficiency — human attention, not an agent-vs-human split), volume-over-time (wipOverTime, throughputOverTime, cfdOverTime, arrivalVsCompletionOverTime, bugShareOverTime, bugTypeTracked), and factoryHealth (leaseExpiries, abandonedClaims, gateRejections, wipCapPressure) metrics. Full definitions: /projektor/agents/flow-metrics/. Two easily-confused pairs: autonomyRatio divides by cycleTime (claimed→done) while flowEfficiency divides by leadTime (ready→done), so flowEfficiency is always ≤ autonomyRatio when there's a ready→claimed queue; and bugTypeTracked:false (no 'bug' task type in the workspace) is distinct from a genuine 0% bug share. Bucketing defaults to weekly (current ISO week plus the preceding 5 weeks); pass granularity: 'day' for daily buckets. agingWip lists only the oldest 10 open items as {ref,title,status,ageDays} (agingWipLimit for more, agingWipTotal for the count); verbose:true returns the raw response. Scoped to one project.",
+ 				"parameters": [
+ 					{
+ 						"name": "projectId",
+@@ -5872,7 +6135,7 @@
+ 					"sprints"
+ 				],
+ 				"summary": "List sprints for a project, ordered by creation date",
+-				"description": "List sprints for a project, ordered by creation date",
++				"description": "List sprints for a project, ordered by creation date. Omit projectId for a workspace-wide list across every project visible to the caller.",
+ 				"parameters": [
+ 					{
+ 						"$ref": "#/components/parameters/WorkspaceSlug"
+@@ -5880,8 +6143,8 @@
+ 					{
+ 						"name": "projectId",
+ 						"in": "query",
+-						"required": true,
+-						"description": "Project UUID",
++						"required": false,
++						"description": "Project UUID. Omit for a workspace-wide list across every project visible to the caller.",
+ 						"schema": {
+ 							"type": "string",
+ 							"format": "uuid"
 diff --git a/apps/docs/src/generated/search-index.json b/apps/docs/src/generated/search-index.json
-index edffb3f..b82f795 100644
+index edffb3f..3711b71 100644
 --- a/apps/docs/src/generated/search-index.json
 +++ b/apps/docs/src/generated/search-index.json
 @@ -1 +1 @@
 -{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, archived state, or epic-closing behaviour (owner/admin only)","params":["name","key","description","agentWipLimit","archived","epicAutoClose","id"]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
-+{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","assigneeIds","sprintId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","assigneeIds","sprintId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit","color"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin o…","params":["name","key","description","agentWipLimit","color","archived","epicAutoClose","id"]}]},"resource-limits":{"keywords":["cloudflare","limits","usage","quota","free plan","d1","kv","r2"],"ops":[{"id":"get_resource_limits","tier":"read","summary":"Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1,…","params":[]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
++{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"list_workspace_feedback_sources","tier":"read","summary":"Workspace-wide version of list_feedback_sources","params":[]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]},{"id":"get_workspace_flow_metrics","tier":"read","summary":"Workspace-wide version of get_flow_metrics","params":["since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","assigneeIds","sprintId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","assigneeIds","sprintId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit","color"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin o…","params":["name","key","description","agentWipLimit","color","archived","epicAutoClose","id"]}]},"resource-limits":{"keywords":["cloudflare","limits","usage","quota","free plan","d1","kv","r2"],"ops":[{"id":"get_resource_limits","tier":"read","summary":"Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1,…","params":[]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
 diff --git a/apps/web/astro.config.mjs b/apps/web/astro.config.mjs
 index 1edacee..522546c 100644
 --- a/apps/web/astro.config.mjs
@@ -4733,10 +5881,77 @@ index 826b7cf..585e8fd 100644
  			</button>
  			{open && popoverPos && (
 diff --git a/apps/web/src/islands/EpicList.test.tsx b/apps/web/src/islands/EpicList.test.tsx
-index 4162b82..f8805fd 100644
+index 4162b82..9a96c7a 100644
 --- a/apps/web/src/islands/EpicList.test.tsx
 +++ b/apps/web/src/islands/EpicList.test.tsx
-@@ -383,15 +383,14 @@ describe("EpicList — priority sort", () => {
+@@ -126,14 +126,15 @@ describe("EpicList", () => {
+ 		expect(screen.getByText(/Loading/i)).toBeTruthy();
+ 	});
+ 
+-	it("shows empty state when there is no projectId in the URL", async () => {
++	it("shows empty state in global mode when there is no projectId in the URL", async () => {
+ 		mockFetchEpics([]);
+ 		render(<EpicList />);
+-		// No projectId → fetchEpics sets loading=false and returns early → empty state
++		// No projectId → global mode: the workspace-wide issues fetch runs and
++		// returns no epics → empty state
+ 		expect(await screen.findByText(/No epics yet/i)).toBeTruthy();
+ 	});
+ 
+-	it("ignores a stale localStorage project id not present in the project list", async () => {
++	it("ignores a stale localStorage project id in global mode — no fallback, no project filter", async () => {
+ 		// No projectId in the URL; localStorage points at a project that no longer exists.
+ 		localStorage.setItem("projektor-last-project-id", "stale-deleted-project");
+ 		const calledUrls: string[] = [];
+@@ -166,15 +167,41 @@ describe("EpicList", () => {
+ 
+ 		render(<EpicList />);
+ 
+-		// Sensible default rendered: falls back to the first project and loads its epics.
++		// Global mode renders the epic without scoping to any project.
+ 		expect((await screen.findAllByText("Big Epic")).length).toBeGreaterThan(0);
+ 
+-		// The stale id never reached an API call.
++		// The stale id never reached an API call, and the issues fetch carries
++		// no project filter at all.
+ 		expect(calledUrls.some((u) => u.includes("stale-deleted-project"))).toBe(false);
+-		expect(calledUrls.some((u) => u.includes("/api/issues") && u.includes("project=p1"))).toBe(
+-			true
+-		);
+-		expect(localStorage.getItem("projektor-last-project-id")).toBe("p1");
++		expect(calledUrls.some((u) => u.includes("/api/issues") && u.includes("project="))).toBe(false);
++		expect(localStorage.getItem("projektor-last-project-id")).toBe("stale-deleted-project");
++	});
++
++	it("lists epics from every project with a Project column in global mode", async () => {
++		const otherEpic: Issue = {
++			...EPIC_ISSUE,
++			id: "e2",
++			number: 11,
++			title: "Other Epic",
++			project_key: "OTH",
++			project_name: "Other",
++		};
++		mockFetchEpics([EPIC_ISSUE, otherEpic]);
++		render(<EpicList />);
++		// Desktop table + mobile card both render the title; assert on the set.
++		expect((await screen.findAllByText("Big Epic")).length).toBeGreaterThan(0);
++		expect(screen.getAllByText("Other Epic").length).toBeGreaterThan(0);
++		expect(screen.getByRole("columnheader", { name: "Project" })).toBeTruthy();
++		expect(screen.getAllByText("Projektor").length).toBeGreaterThan(0);
++		expect(screen.getAllByText("Other").length).toBeGreaterThan(0);
++	});
++
++	it("shows no Project column when scoped to one project", async () => {
++		history.replaceState(null, "", "?projectId=p1");
++		mockFetchEpics([EPIC_ISSUE]);
++		render(<EpicList />);
++		expect((await screen.findAllByText("Big Epic")).length).toBeGreaterThan(0);
++		expect(screen.queryByRole("columnheader", { name: "Project" })).toBeNull();
+ 	});
+ 
+ 	it("renders epic rows after fetch resolves", async () => {
+@@ -383,15 +410,14 @@ describe("EpicList — priority sort", () => {
  		const header = screen.getByRole("columnheader", { name: /Priority/i });
  
  		// Before clicking: no indicator
@@ -4758,15 +5973,30 @@ index 4162b82..f8805fd 100644
  	});
  });
 diff --git a/apps/web/src/islands/EpicList.tsx b/apps/web/src/islands/EpicList.tsx
-index 74e671b..c431a93 100644
+index 74e671b..3d56b86 100644
 --- a/apps/web/src/islands/EpicList.tsx
 +++ b/apps/web/src/islands/EpicList.tsx
-@@ -1,3 +1,4 @@
+@@ -1,10 +1,18 @@
 +import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "@heroicons/react/24/outline";
  import { useCallback, useEffect, useRef, useState } from "preact/hooks";
- import { useCurrentProject } from "../lib/project-context";
+-import { useCurrentProject } from "../lib/project-context";
++import {
++	currentProject,
++	ensureProjectResolved,
++	projectReady,
++	projectsList,
++	projectError as storeProjectError,
++} from "../lib/project-context";
  import { statusDisplayName } from "../lib/status";
-@@ -118,7 +119,15 @@ function computeDerivedStatuses(epics: readonly Issue[]): TaskStatus[] {
+ import { apiFetch } from "../utils/api-client";
+ import { issueUrl } from "../utils/issue-url";
+ import { PRIORITY_OPTIONS } from "../utils/issue-utils";
+ import { fetchAllIssues } from "../utils/paginate";
++import { fetchProjects, readUrlProjectId } from "../utils/resolve-project-id";
+ import {
+ 	CATEGORY_COLORS,
+ 	type Issue,
+@@ -118,7 +126,15 @@ function computeDerivedStatuses(epics: readonly Issue[]): TaskStatus[] {
  
  function sortIndicator(key: SortKey, sortBy: SortKey, sortDir: "asc" | "desc") {
  	if (sortBy !== key) return null;
@@ -4783,7 +6013,7 @@ index 74e671b..c431a93 100644
  }
  
  interface EpicListHeaderProps {
-@@ -156,7 +165,7 @@ function EpicListHeader(props: EpicListHeaderProps) {
+@@ -156,7 +172,7 @@ function EpicListHeader(props: EpicListHeaderProps) {
  			/>
  			{props.epicTypeId && (
  				<Button variant="primary" size="sm" onClick={props.onOpenCreate}>
@@ -4792,8 +6022,327 @@ index 74e671b..c431a93 100644
  				</Button>
  			)}
  		</div>
+@@ -227,6 +243,15 @@ function useEpicFilters() {
+ 
+ function useProjectSelection(workspaceSlug: string | undefined) {
+ 	const [epicTypeId, setEpicTypeId] = useState<string | null>(null);
++	const [globalProjects, setGlobalProjects] = useState<ProjectMeta[]>([]);
++	const [globalReady, setGlobalReady] = useState(false);
++	const [globalError, setGlobalError] = useState<string | null>(null);
++
++	// Global mode: no project hint in the URL (the All Projects context). The
++	// page lists every project's epics and never resolves a fallback project —
++	// the store's localStorage/first-project fallback is skipped entirely.
++	// Scoped mode keeps the store behaviour exactly as before.
++	const isGlobal = readUrlProjectId() === null;
+ 
+ 	useEffect(() => {
+ 		(async () => {
+@@ -245,18 +270,40 @@ function useProjectSelection(workspaceSlug: string | undefined) {
+ 		})();
+ 	}, [workspaceSlug]);
+ 
+-	const {
+-		project,
+-		projects,
+-		error: projectError,
+-		ready: projectIdReady,
+-	} = useCurrentProject(workspaceSlug);
+-
+-	return { projectId: project?.id ?? null, projectIdReady, projectError, epicTypeId, projects };
++	useEffect(() => {
++		if (isGlobal) {
++			fetchProjects<ProjectMeta>(workspaceSlug)
++				.then((list) => setGlobalProjects(list))
++				.catch(() => setGlobalError("Failed to load projects"))
++				.finally(() => setGlobalReady(true));
++		} else {
++			ensureProjectResolved(workspaceSlug);
++		}
++	}, [workspaceSlug, isGlobal]);
++
++	if (isGlobal) {
++		return {
++			isGlobal,
++			projectId: null as string | null,
++			projectIdReady: globalReady,
++			projectError: globalError,
++			epicTypeId,
++			projects: globalProjects,
++		};
++	}
++	return {
++		isGlobal,
++		projectId: currentProject.value?.id ?? null,
++		projectIdReady: projectReady.value,
++		projectError: storeProjectError.value,
++		epicTypeId,
++		projects: projectsList.value,
++	};
+ }
+ 
+ interface UseEpicsDataOptions {
+ 	projectId: string | null;
++	isGlobal: boolean;
+ 	projectIdReady: boolean;
+ 	epicTypeId: string | null;
+ 	workspaceSlug: string | undefined;
+@@ -267,6 +314,7 @@ interface UseEpicsDataOptions {
+ 
+ function useEpicsData({
+ 	projectId,
++	isGlobal,
+ 	projectIdReady,
+ 	epicTypeId,
+ 	workspaceSlug,
+@@ -279,21 +327,18 @@ function useEpicsData({
+ 	const [error, setError] = useState<string | null>(null);
+ 
+ 	const fetchEpics = useCallback(async () => {
+-		if (!projectId) {
+-			setLoading(false);
+-			return;
+-		}
+ 		if (!epicTypeId) return; // stay loading while task-types resolves
+ 		setLoading(true);
+ 		setError(null);
+ 		try {
+ 			const qs = new URLSearchParams({
+-				project: projectId,
+ 				typeId: epicTypeId,
+ 				// PROJ-441: child rollups computed server-side in one grouped query,
+ 				// attached per item — replaces the old per-epic getIssue fan-out.
+ 				includeRollups: "1",
+ 			});
++			// Global mode omits the project filter: every project's epics.
++			if (!isGlobal && projectId) qs.set("project", projectId);
+ 			applyDateRangeParams(qs, filterDateField, filterDateFrom, filterDateTo);
+ 			setEpics(await fetchAllIssues<EpicItem>(qs, workspaceSlug));
+ 		} catch (e) {
+@@ -301,7 +346,15 @@ function useEpicsData({
+ 		} finally {
+ 			setLoading(false);
+ 		}
+-	}, [projectId, epicTypeId, workspaceSlug, filterDateField, filterDateFrom, filterDateTo]);
++	}, [
++		projectId,
++		isGlobal,
++		epicTypeId,
++		workspaceSlug,
++		filterDateField,
++		filterDateFrom,
++		filterDateTo,
++	]);
+ 
+ 	useEffect(() => {
+ 		if (projectIdReady) fetchEpics();
+@@ -387,7 +440,7 @@ export default function EpicList({ workspaceSlug }: Props) {
+ 		setFilterDateTo,
+ 	} = useEpicFilters();
+ 
+-	const { projectId, projectIdReady, projectError, epicTypeId, projects } =
++	const { isGlobal, projectId, projectIdReady, projectError, epicTypeId, projects } =
+ 		useProjectSelection(workspaceSlug);
+ 
+ 	const [sortBy, setSortBy] = useState<SortKey>("created_at");
+@@ -395,6 +448,7 @@ export default function EpicList({ workspaceSlug }: Props) {
+ 
+ 	const { epics, loading, error, fetchEpics } = useEpicsData({
+ 		projectId,
++		isGlobal,
+ 		projectIdReady,
+ 		epicTypeId,
+ 		workspaceSlug,
+@@ -459,6 +513,7 @@ export default function EpicList({ workspaceSlug }: Props) {
+ 			<EpicsTable
+ 				epics={epics}
+ 				filteredEpics={filteredEpics}
++				isGlobal={isGlobal}
+ 				sortBy={sortBy}
+ 				sortDir={sortDir}
+ 				toggleSort={toggleSort}
+@@ -485,12 +540,20 @@ export default function EpicList({ workspaceSlug }: Props) {
+ interface EpicsTableProps {
+ 	epics: EpicItem[];
+ 	filteredEpics: EpicItem[];
++	isGlobal: boolean;
+ 	sortBy: SortKey;
+ 	sortDir: "asc" | "desc";
+ 	toggleSort: (key: SortKey) => void;
+ }
+ 
+-function EpicsTable({ epics, filteredEpics, sortBy, sortDir, toggleSort }: EpicsTableProps) {
++function EpicsTable({
++	epics,
++	filteredEpics,
++	isGlobal,
++	sortBy,
++	sortDir,
++	toggleSort,
++}: EpicsTableProps) {
+ 	if (epics.length === 0) {
+ 		return (
+ 			<EmptyState
+@@ -512,6 +575,7 @@ function EpicsTable({ epics, filteredEpics, sortBy, sortDir, toggleSort }: Epics
+ 					<thead>
+ 						<tr>
+ 							<th class={TH_CLASS}>Title</th>
++							{isGlobal && <th class={TH_CLASS}>Project</th>}
+ 							<th class={TH_CLASS}>Status</th>
+ 							<th
+ 								class={`${TH_CLASS} cursor-pointer select-none hover:text-text-base`}
+@@ -524,21 +588,21 @@ function EpicsTable({ epics, filteredEpics, sortBy, sortDir, toggleSort }: Epics
+ 					</thead>
+ 					<tbody>
+ 						{sorted.map((ep) => (
+-							<EpicRow key={ep.id} ep={ep} rollup={ep.rollup} />
++							<EpicRow key={ep.id} ep={ep} rollup={ep.rollup} isGlobal={isGlobal} />
+ 						))}
+ 					</tbody>
+ 				</table>
+ 			</div>
+ 			<div class="hidden max-sm:flex max-sm:flex-col max-sm:gap-3">
+ 				{sorted.map((ep) => (
+-					<EpicMobileCard key={ep.id} ep={ep} rollup={ep.rollup} />
++					<EpicMobileCard key={ep.id} ep={ep} rollup={ep.rollup} isGlobal={isGlobal} />
+ 				))}
+ 			</div>
+ 		</>
+ 	);
+ }
+ 
+-function EpicMobileCard({ ep, rollup }: EpicRowProps) {
++function EpicMobileCard({ ep, rollup, isGlobal }: EpicRowProps) {
+ 	const statusColor = CATEGORY_COLORS[ep.status_category ?? ""] ?? "var(--text-muted)";
+ 	return (
+ 		<Card>
+@@ -548,6 +612,9 @@ function EpicMobileCard({ ep, rollup }: EpicRowProps) {
+ 			>
+ 				{ep.title}
+ 			</a>
++			{isGlobal && (
++				<div class="text-xs text-text-muted">{ep.project_name ?? ep.project_key ?? "—"}</div>
++			)}
+ 			<div class="flex justify-between items-center gap-2">
+ 				<span class="font-medium text-[0.8rem]" style={{ color: statusColor }}>
+ 					{statusDisplayName(ep.status_name, ep.status_key)}
+@@ -566,9 +633,10 @@ function EpicMobileCard({ ep, rollup }: EpicRowProps) {
+ interface EpicRowProps {
+ 	ep: Issue;
+ 	rollup: EpicRollup | undefined;
++	isGlobal: boolean;
+ }
+ 
+-function EpicRow({ ep, rollup }: EpicRowProps) {
++function EpicRow({ ep, rollup, isGlobal }: EpicRowProps) {
+ 	const statusColor = CATEGORY_COLORS[ep.status_category ?? ""] ?? "var(--text-muted)";
+ 	return (
+ 		<tr class="group">
+@@ -580,6 +648,11 @@ function EpicRow({ ep, rollup }: EpicRowProps) {
+ 					{ep.title}
+ 				</a>
+ 			</td>
++			{isGlobal && (
++				<td class={CELL_CLASS}>
++					<span class="text-xs text-text-muted">{ep.project_name ?? ep.project_key ?? "—"}</span>
++				</td>
++			)}
+ 			<td class={CELL_CLASS}>
+ 				<span class="font-medium text-[0.8rem]" style={{ color: statusColor }}>
+ 					{statusDisplayName(ep.status_name, ep.status_key)}
+diff --git a/apps/web/src/islands/FeedbackSourceGrid.test.tsx b/apps/web/src/islands/FeedbackSourceGrid.test.tsx
+index bb2ac1a..a51ae61 100644
+--- a/apps/web/src/islands/FeedbackSourceGrid.test.tsx
++++ b/apps/web/src/islands/FeedbackSourceGrid.test.tsx
+@@ -138,3 +138,86 @@ describe("FeedbackSourceGrid", () => {
+ 		expect(await screen.findByText(/Only workspace owners and admins/i)).toBeTruthy();
+ 	});
+ });
++
++describe("FeedbackSourceGrid — global mode (no projectId prop, no URL hint)", () => {
++	const WORKSPACE_SOURCE_A = {
++		...ACTIVE_SOURCE,
++		projectId: "p1",
++		projectName: "Projektor",
++		totalCount: 5,
++		lastSeenAt: 5000,
++	};
++	const WORKSPACE_SOURCE_B = {
++		...REVOKED_SOURCE,
++		projectId: "p2",
++		projectName: "Other",
++		totalCount: 0,
++		lastSeenAt: 0,
++	};
++
++	function stubGlobalFetch() {
++		const calledUrls: string[] = [];
++		vi.stubGlobal(
++			"fetch",
++			vi.fn().mockImplementation((url: string) => {
++				const u = String(url);
++				calledUrls.push(u);
++				if (u.endsWith("/api/feedback-sources")) {
++					return Promise.resolve({
++						ok: true,
++						json: () => Promise.resolve([WORKSPACE_SOURCE_A, WORKSPACE_SOURCE_B]),
++					});
++				}
++				if (u.endsWith("/api/projects")) {
++					return Promise.resolve({
++						ok: true,
++						json: () =>
++							Promise.resolve([
++								{ id: "p1", name: "Projektor" },
++								{ id: "p2", name: "Other" },
++							]),
++					});
++				}
++				return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
++			})
++		);
++		return calledUrls;
++	}
++
++	it("lists sources from every project, grouped under project headings", async () => {
++		const calledUrls = stubGlobalFetch();
++		render(<FeedbackSourceGrid workspaceSlug="my-ws" />);
++		expect(await screen.findByText("Onboarding survey")).toBeTruthy();
++		expect(screen.getByText("Old widget")).toBeTruthy();
++		// Project group headings (with the source count).
++		expect(screen.getByText("Projektor")).toBeTruthy();
++		expect(screen.getByText("Other")).toBeTruthy();
++		// Workspace totals come from the list rows — no per-project summary call.
++		expect(screen.getByText("5 total")).toBeTruthy();
++		expect(calledUrls.some((u) => u.includes("/api/projects/"))).toBe(false);
++		expect(calledUrls.some((u) => u.includes("/feedback/summary"))).toBe(false);
++		expect(calledUrls.some((u) => u.endsWith("/api/feedback-sources"))).toBe(true);
++	});
++
++	it("offers a project picker in the New source modal", async () => {
++		stubGlobalFetch();
++		render(<FeedbackSourceGrid workspaceSlug="my-ws" />);
++		await screen.findByText("Onboarding survey");
++		fireEvent.click(screen.getByRole("button", { name: /New source/i }));
++		expect(await screen.findByRole("dialog", { name: /New feedback source/i })).toBeTruthy();
++		expect(screen.getByLabelText("Select project")).toBeTruthy();
++	});
++
++	it("renders an access-denied notice on a 403 workspace-list response", async () => {
++		vi.stubGlobal(
++			"fetch",
++			vi
++				.fn()
++				.mockImplementation(() =>
++					Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({}) })
++				)
++		);
++		render(<FeedbackSourceGrid workspaceSlug="my-ws" />);
++		expect(await screen.findByText(/Only workspace owners and admins/i)).toBeTruthy();
++	});
++});
 diff --git a/apps/web/src/islands/FeedbackSourceGrid.tsx b/apps/web/src/islands/FeedbackSourceGrid.tsx
-index 4c16e62..3a7dc33 100644
+index 4c16e62..e9966cc 100644
 --- a/apps/web/src/islands/FeedbackSourceGrid.tsx
 +++ b/apps/web/src/islands/FeedbackSourceGrid.tsx
 @@ -1,3 +1,4 @@
@@ -4801,7 +6350,29 @@ index 4c16e62..3a7dc33 100644
  import { useCallback, useEffect, useState } from "preact/hooks";
  import {
  	currentProject,
-@@ -67,7 +68,7 @@ function NewSourceCard({ onClick }: { onClick: () => void }) {
+@@ -6,6 +7,7 @@ import {
+ 	projectError as storeProjectError,
+ } from "../lib/project-context";
+ import { apiFetch } from "../utils/api-client";
++import { fetchProjects, readUrlProjectId } from "../utils/resolve-project-id";
+ import type { FeedbackSource, FeedbackVersionSummary } from "./FeedbackSourceSettings";
+ import NewSourceModal from "./NewSourceModal";
+ 
+@@ -16,6 +18,13 @@ interface SourceSummary {
+ 	versions: FeedbackVersionSummary[];
+ }
+ 
++interface WorkspaceSource extends FeedbackSource {
++	projectId: string;
++	projectName: string;
++	totalCount: number;
++	lastSeenAt: number;
++}
++
+ interface Props {
+ 	workspaceSlug?: string;
+ 	projectId?: string;
+@@ -67,21 +76,50 @@ function NewSourceCard({ onClick }: { onClick: () => void }) {
  			onClick={onClick}
  			class={`${CARD_CLASS} items-center justify-center text-text-muted font-medium min-h-[104px] cursor-pointer`}
  		>
@@ -4810,6 +6381,171 @@ index 4c16e62..3a7dc33 100644
  		</button>
  	);
  }
+ 
++/** Global mode groups sources under their project (workspace-list order:
++ * project name, then newest first). */
++function groupSourcesByProject(
++	sources: readonly WorkspaceSource[]
++): Array<{ projectName: string; sources: WorkspaceSource[] }> {
++	const groups: Array<{ projectName: string; sources: WorkspaceSource[] }> = [];
++	const byName = new Map<string, WorkspaceSource[]>();
++	for (const s of sources) {
++		const list = byName.get(s.projectName);
++		if (list) {
++			list.push(s);
++		} else {
++			const next: WorkspaceSource[] = [s];
++			byName.set(s.projectName, next);
++			groups.push({ projectName: s.projectName, sources: next });
++		}
++	}
++	return groups;
++}
++
+ export default function FeedbackSourceGrid({ workspaceSlug, projectId: projectIdProp }: Props) {
++	// Global mode: no projectId prop AND no project hint in the URL (the All
++	// Projects context). The grid lists every project's sources and never
++	// resolves a fallback project — ensureProjectResolved (and its
++	// localStorage/first-project fallback) is skipped entirely here. Scoped
++	// mode (prop, or URL hint via the store) is unchanged.
++	const isGlobal = projectIdProp === undefined && readUrlProjectId() === null;
++
+ 	useEffect(() => {
+-		if (!projectIdProp) ensureProjectResolved(workspaceSlug);
+-	}, [projectIdProp, workspaceSlug]);
++		if (!projectIdProp && !isGlobal) ensureProjectResolved(workspaceSlug);
++	}, [projectIdProp, isGlobal, workspaceSlug]);
+ 
+-	const resolvedReady = projectIdProp !== undefined || projectReady.value;
+-	const projectId = projectIdProp ?? currentProject.value?.id ?? "";
+-	const resolveError = projectIdProp ? null : storeProjectError.value;
++	const resolvedReady = projectIdProp !== undefined || isGlobal || projectReady.value;
++	const projectId = projectIdProp ?? (isGlobal ? "" : (currentProject.value?.id ?? ""));
++	const resolveError = projectIdProp || isGlobal ? null : storeProjectError.value;
+ 
+ 	const [sources, setSources] = useState<FeedbackSource[]>([]);
++	const [workspaceSources, setWorkspaceSources] = useState<WorkspaceSource[]>([]);
++	const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
+ 	const [summaries, setSummaries] = useState<SourceSummary[]>([]);
+ 	const [loading, setLoading] = useState(true);
+ 	const [forbidden, setForbidden] = useState(false);
+@@ -91,6 +129,45 @@ export default function FeedbackSourceGrid({ workspaceSlug, projectId: projectId
+ 
+ 	const fetchAll = useCallback(
+ 		async (opts?: Readonly<{ background?: boolean }>) => {
++			if (isGlobal) {
++				if (!opts?.background) setLoading(true);
++				setFetchError(null);
++				setForbidden(false);
++				try {
++					const [rows, allProjects] = await Promise.all([
++						apiFetch<WorkspaceSource[]>("/api/feedback-sources", { workspaceSlug }),
++						fetchProjects<{ id: string; name: string }>(workspaceSlug),
++					]);
++					const list = Array.isArray(rows) ? rows : [];
++					setWorkspaceSources(list);
++					setProjects(allProjects);
++					// The workspace list already carries each source's totals and
++					// last-seen, so no per-project summary call is needed.
++					setSummaries(
++						list.map((s) => ({
++							sourceId: s.id,
++							sourceName: s.name,
++							totalCount: s.totalCount,
++							versions: [
++								{
++									appVersion: null,
++									totalCount: s.totalCount,
++									withCommentCount: 0,
++									thumbsUpPct: null,
++									avgFiveStar: null,
++									lastSeenAt: s.lastSeenAt,
++								},
++							],
++						}))
++					);
++				} catch (e) {
++					if (String(e).includes(": 403")) setForbidden(true);
++					else setFetchError(String(e));
++				} finally {
++					if (!opts?.background) setLoading(false);
++				}
++				return;
++			}
+ 			if (!projectId) return;
+ 			if (!opts?.background) setLoading(true);
+ 			setFetchError(null);
+@@ -113,17 +190,17 @@ export default function FeedbackSourceGrid({ workspaceSlug, projectId: projectId
+ 				if (!opts?.background) setLoading(false);
+ 			}
+ 		},
+-		[projectId, workspaceSlug]
++		[isGlobal, projectId, workspaceSlug]
+ 	);
+ 
+ 	useEffect(() => {
+ 		if (!resolvedReady) return;
+-		if (!projectId) {
++		if (!isGlobal && !projectId) {
+ 			setLoading(false);
+ 			return;
+ 		}
+ 		fetchAll();
+-	}, [resolvedReady, projectId, fetchAll]);
++	}, [resolvedReady, isGlobal, projectId, fetchAll]);
+ 
+ 	if (loading) return <p aria-live="polite">Loading feedback sources…</p>;
+ 	if (forbidden) {
+@@ -144,6 +221,49 @@ export default function FeedbackSourceGrid({ workspaceSlug, projectId: projectId
+ 
+ 	const summaryBySource = new Map(summaries.map((s) => [s.sourceId, s]));
+ 
++	if (isGlobal) {
++		const groups = groupSourcesByProject(workspaceSources);
++		// The new source belongs to one project: the modal carries a picker
++		// (default: first project) instead of scoping the whole page.
++		const defaultProjectId = projects[0]?.id ?? "";
++		return (
++			<section>
++				<h1 class="text-xl font-bold text-text-base mb-4">Feedback sources</h1>
++				{groups.length === 0 ? (
++					<p class="text-sm text-text-muted">No feedback sources yet.</p>
++				) : (
++					groups.map(({ projectName, sources: groupSources }) => (
++						<section key={projectName} class="mb-6 last:mb-0">
++							<h2 class="m-0 mb-3 text-sm font-semibold text-text-base">
++								{projectName}{" "}
++								<span class="font-normal text-text-muted">
++									{groupSources.length} source{groupSources.length !== 1 ? "s" : ""}
++								</span>
++							</h2>
++							<div class="grid gap-4 grid-cols-[repeat(auto-fill,minmax(240px,1fr))]">
++								{groupSources.map((s) => (
++									<SourceCard key={s.id} source={s} summary={summaryBySource.get(s.id)} />
++								))}
++							</div>
++						</section>
++					))
++				)}
++				<div class="grid gap-4 grid-cols-[repeat(auto-fill,minmax(240px,1fr))] mt-4">
++					<NewSourceCard onClick={() => setShowCreate(true)} />
++				</div>
++				{showCreate && (
++					<NewSourceModal
++						projectId={defaultProjectId}
++						projects={projects}
++						workspaceSlug={workspaceSlug}
++						onClose={() => setShowCreate(false)}
++						onCreated={() => fetchAll({ background: true })}
++					/>
++				)}
++			</section>
++		);
++	}
++
+ 	return (
+ 		<section>
+ 			<h1 class="text-xl font-bold text-text-base mb-4">Feedback sources</h1>
 diff --git a/apps/web/src/islands/FeedbackSourceSettings.tsx b/apps/web/src/islands/FeedbackSourceSettings.tsx
 index 650f1f9..cb05b06 100644
 --- a/apps/web/src/islands/FeedbackSourceSettings.tsx
@@ -6134,8 +7870,59 @@ index fbe10af..0bea7be 100644
  			</button>
  			{open && popoverPos && (
  				<Popover
+diff --git a/apps/web/src/islands/MetricsDashboard.test.tsx b/apps/web/src/islands/MetricsDashboard.test.tsx
+index 45a1cc9..ca72997 100644
+--- a/apps/web/src/islands/MetricsDashboard.test.tsx
++++ b/apps/web/src/islands/MetricsDashboard.test.tsx
+@@ -237,19 +237,42 @@ describe("MetricsDashboard", () => {
+ 		await expectEmptyChartStates();
+ 	});
+ 
+-	it("shows a message when no project is specified", async () => {
++	it("no URL param is global mode: loads workspace-wide metrics instead of 'No project specified'", async () => {
++		const fetchMock = mockFetchMetrics(FULL_METRICS);
+ 		render(<MetricsDashboard />);
+-		expect(await screen.findByText(/No project specified/i)).toBeTruthy();
++		expect(await screen.findByText("Throughput")).toBeTruthy();
++		expect(screen.queryByText(/No project specified/i)).toBeNull();
++		// The global endpoint carries no project segment.
++		expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("/api/flow-metrics"))).toBe(
++			true
++		);
++		expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/projects/"))).toBe(
++			false
++		);
++		// Code hotspots is per-project: hidden in global mode.
++		expect(screen.queryByText(/Code hotspots/i)).toBeNull();
+ 	});
+ 
+-	it("falls back to the stored project id when no URL param is present, matching ProjectNav (PROJ-723)", async () => {
++	it("no URL param no longer falls back to the stored project id — global mode aggregates the workspace (PROJ-723 superseded by global views)", async () => {
+ 		localStorage.setItem("projektor-last-project-id", "p1");
+-		mockFetchMetrics(FULL_METRICS);
++		const fetchMock = mockFetchMetrics(FULL_METRICS);
+ 		render(<MetricsDashboard />);
+ 		expect(await screen.findByText("Throughput")).toBeTruthy();
++		expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/projects/p1"))).toBe(
++			false
++		);
++		expect(localStorage.getItem("projektor-last-project-id")).toBe("p1");
+ 		localStorage.removeItem("projektor-last-project-id");
+ 	});
+ 
++	it("shows the Code hotspots section when scoped to one project", async () => {
++		history.replaceState(null, "", "?projectId=p1");
++		mockFetchMetrics(FULL_METRICS);
++		render(<MetricsDashboard />);
++		await screen.findByText("Throughput");
++		expect(screen.getByText(/Code hotspots/i)).toBeTruthy();
++	});
++
+ 	it("renders a help icon per stat/chart section and shows the definitions-map popover on click", async () => {
+ 		history.replaceState(null, "", "?projectId=p1");
+ 		mockFetchMetrics(FULL_METRICS);
 diff --git a/apps/web/src/islands/MetricsDashboard.tsx b/apps/web/src/islands/MetricsDashboard.tsx
-index 7d04b32..b9cd0c1 100644
+index 7d04b32..9d80677 100644
 --- a/apps/web/src/islands/MetricsDashboard.tsx
 +++ b/apps/web/src/islands/MetricsDashboard.tsx
 @@ -1,3 +1,4 @@
@@ -6143,7 +7930,65 @@ index 7d04b32..b9cd0c1 100644
  import type { ComponentChildren } from "preact";
  import { useEffect, useMemo, useState } from "preact/hooks";
  import type uPlot from "uplot";
-@@ -255,7 +256,20 @@ function RangeControls({
+@@ -8,6 +9,7 @@ import {
+ 	projectError as storeProjectError,
+ } from "../lib/project-context";
+ import { apiFetch } from "../utils/api-client";
++import { readUrlProjectId } from "../utils/resolve-project-id";
+ import CodeHeatmap from "./charts/CodeHeatmap";
+ import UplotChart, { createTooltipPlugin } from "./charts/UplotChart";
+ import { MetricHelp, SectionHeading } from "./MetricHelp";
+@@ -170,14 +172,35 @@ function useFlowMetrics(workspaceSlug: string | undefined, range: RangeState) {
+ 	const [loading, setLoading] = useState(true);
+ 	const [fetchError, setFetchError] = useState<string | null>(null);
+ 
++	// Global mode: no project hint in the URL (the All Projects context). The
++	// page aggregates flow metrics across every visible project and never
++	// resolves a fallback project — ensureProjectResolved (and its
++	// localStorage/first-project fallback) is skipped entirely here. Scoped
++	// mode below is unchanged.
++	const isGlobal = readUrlProjectId() === null;
++
+ 	useEffect(() => {
+-		ensureProjectResolved(workspaceSlug);
+-	}, [workspaceSlug]);
++		if (!isGlobal) ensureProjectResolved(workspaceSlug);
++	}, [workspaceSlug, isGlobal]);
+ 
+ 	const projectId = projectReady.value ? (currentProject.value?.id ?? null) : undefined;
+ 	const error = storeProjectError.value ?? fetchError;
+ 
+ 	useEffect(() => {
++		if (isGlobal) {
++			setLoading(true);
++			setFetchError(null);
++			const query = new URLSearchParams({
++				since: String(dateStrToEpochStart(range.since)),
++				until: String(dateStrToEpochEnd(range.until)),
++				granularity: range.granularity,
++			});
++			apiFetch<FlowMetrics>(`/api/flow-metrics?${query}`, { workspaceSlug })
++				.then((data) => setMetrics(data))
++				.catch((e) => setFetchError(String(e)))
++				.finally(() => setLoading(false));
++			return;
++		}
+ 		if (projectId === undefined) return;
+ 		if (!projectId) {
+ 			setLoading(false);
+@@ -196,9 +219,9 @@ function useFlowMetrics(workspaceSlug: string | undefined, range: RangeState) {
+ 			.then((data) => setMetrics(data))
+ 			.catch((e) => setFetchError(String(e)))
+ 			.finally(() => setLoading(false));
+-	}, [projectId, workspaceSlug, range.since, range.until, range.granularity]);
++	}, [isGlobal, projectId, workspaceSlug, range.since, range.until, range.granularity]);
+ 
+-	return { projectId, metrics, loading, error };
++	return { isGlobal, projectId, metrics, loading, error };
+ }
+ 
+ function RangeControls({
+@@ -255,7 +278,20 @@ function RangeControls({
  	);
  }
  
@@ -6165,7 +8010,7 @@ index 7d04b32..b9cd0c1 100644
  	return (
  		<div class="px-4 py-3 bg-surface border border-border rounded-lg min-w-0">
  			<p class="m-0 mb-1 text-[0.72rem] font-semibold text-text-muted uppercase tracking-[0.04em]">
-@@ -288,6 +302,7 @@ function DistributionTiles({
+@@ -288,6 +324,7 @@ function DistributionTiles({
  	dist,
  	format = formatDuration,
  	showHeading = true,
@@ -6173,7 +8018,7 @@ index 7d04b32..b9cd0c1 100644
  }: {
  	metricId: MetricId;
  	title?: string;
-@@ -295,6 +310,9 @@ function DistributionTiles({
+@@ -295,6 +332,9 @@ function DistributionTiles({
  	dist: Distribution;
  	format?: (v: number | null) => string;
  	showHeading?: boolean;
@@ -6183,7 +8028,7 @@ index 7d04b32..b9cd0c1 100644
  }) {
  	const def = METRIC_DEFINITIONS[metricId];
  	return (
-@@ -307,7 +325,7 @@ function DistributionTiles({
+@@ -307,7 +347,7 @@ function DistributionTiles({
  			)}
  			{showHeading && caption && <p class="m-0 mb-3 text-[0.72rem] text-text-muted">{caption}</p>}
  			<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -6192,7 +8037,7 @@ index 7d04b32..b9cd0c1 100644
  				<StatTile label="Avg" value={format(dist.avg)} />
  				<StatTile label="p50" value={format(dist.p50)} />
  				<StatTile label="p90" value={format(dist.p90)} />
-@@ -707,9 +725,9 @@ function SectionBand({
+@@ -707,9 +747,9 @@ function SectionBand({
  						<span class="flex items-center gap-2">
  							<span
  								aria-hidden="true"
@@ -6204,7 +8049,7 @@ index 7d04b32..b9cd0c1 100644
  							</span>
  							<h2 class="m-0 inline text-lg font-bold text-text-base">{title}</h2>
  						</span>
-@@ -735,7 +753,7 @@ function SectionBand({
+@@ -735,7 +775,7 @@ function SectionBand({
  function FlowBand({ metrics }: { metrics: FlowMetrics }) {
  	return (
  		<SectionBand title="Flow">
@@ -6213,16 +8058,164 @@ index 7d04b32..b9cd0c1 100644
  			<DistributionTiles metricId="cycle-time" dist={metrics.cycleTime} />
  
  			<div class="mb-8">
+@@ -879,9 +919,11 @@ function FactoryHealthBand({ factoryHealth }: { factoryHealth: FlowMetrics["fact
+ 
+ export default function MetricsDashboard({ workspaceSlug }: Props) {
+ 	const [range, setRange] = useRangeUrlSync();
+-	const { projectId, metrics, loading, error } = useFlowMetrics(workspaceSlug, range);
++	const { isGlobal, projectId, metrics, loading, error } = useFlowMetrics(workspaceSlug, range);
+ 
+-	if (!projectId && !loading) {
++	// "No project specified" is the scoped-mode gate only: in global mode a
++	// null projectId is expected (the page aggregates the whole workspace).
++	if (!isGlobal && !projectId && !loading) {
+ 		return <p class="text-text-muted">No project specified. Add ?projectId= to the URL.</p>;
+ 	}
+ 
+@@ -902,20 +944,25 @@ export default function MetricsDashboard({ workspaceSlug }: Props) {
+ 					<FlowBand metrics={metrics} />
+ 					<EfficiencyBand metrics={metrics} />
+ 
+-					<SectionBand
+-						title="Code hotspots"
+-						collapsible
+-						summary="Which parts of the codebase agents are working in."
+-					>
+-						{projectId && (
+-							<CodeHeatmap
+-								workspaceSlug={workspaceSlug}
+-								projectId={projectId}
+-								since={dateStrToEpochStart(range.since)}
+-								until={dateStrToEpochEnd(range.until)}
+-							/>
+-						)}
+-					</SectionBand>
++					{/* Code hotspots is per-project (its API takes one project), so
++					    the section is hidden in global mode rather than faked
++					    with a fallback project. */}
++					{!isGlobal && (
++						<SectionBand
++							title="Code hotspots"
++							collapsible
++							summary="Which parts of the codebase agents are working in."
++						>
++							{projectId && (
++								<CodeHeatmap
++									workspaceSlug={workspaceSlug}
++									projectId={projectId}
++									since={dateStrToEpochStart(range.since)}
++									until={dateStrToEpochEnd(range.until)}
++								/>
++							)}
++						</SectionBand>
++					)}
+ 
+ 					<FactoryHealthBand factoryHealth={metrics.factoryHealth} />
+ 				</>
 diff --git a/apps/web/src/islands/NewSourceModal.tsx b/apps/web/src/islands/NewSourceModal.tsx
-index 49ef46d..bfd6f54 100644
+index 49ef46d..de41ded 100644
 --- a/apps/web/src/islands/NewSourceModal.tsx
 +++ b/apps/web/src/islands/NewSourceModal.tsx
-@@ -1,3 +1,4 @@
+@@ -1,11 +1,17 @@
+-import { useState } from "preact/hooks";
 +import { ExclamationTriangleIcon } from "@heroicons/react/24/outline";
- import { useState } from "preact/hooks";
++import { useEffect, useState } from "preact/hooks";
  import { apiFetch } from "../utils/api-client";
  import { Button } from "./ui/Button";
-@@ -152,8 +153,9 @@ export default function NewSourceModal({ projectId, workspaceSlug, onClose, onCr
+ import { Dialog } from "./ui/Dialog";
+ import { Input, Textarea } from "./ui/Input";
++import Select from "./ui/Select";
+ 
+ interface Props {
+ 	projectId: string;
++	/** Global mode passes the workspace's projects so the new source can be
++	 * aimed at one project via a picker (default: the first). When omitted
++	 * the modal posts to projectId exactly as before. */
++	projects?: Array<{ id: string; name: string }>;
+ 	workspaceSlug?: string;
+ 	onClose: () => void;
+ 	onCreated: () => void;
+@@ -35,6 +41,9 @@ function NewSourceForm({
+ 	error,
+ 	onSubmit,
+ 	onCancel,
++	projects,
++	selectedProjectId,
++	onProjectChange,
+ }: {
+ 	name: string;
+ 	setName: (v: string) => void;
+@@ -46,6 +55,9 @@ function NewSourceForm({
+ 	error: string | null;
+ 	onSubmit: (e: Event) => void;
+ 	onCancel: () => void;
++	projects?: Array<{ id: string; name: string }>;
++	selectedProjectId: string;
++	onProjectChange: (v: string) => void;
+ }) {
+ 	return (
+ 		<form onSubmit={onSubmit}>
+@@ -54,6 +66,20 @@ function NewSourceForm({
+ 					{error}
+ 				</p>
+ 			)}
++			{projects && projects.length > 1 && (
++				<div class="mb-[0.875rem]">
++					{/* biome-ignore lint/a11y/noLabelWithoutControl: Select uses ariaLabel for accessibility */}
++					<label class="block text-[0.78rem] font-semibold text-text-muted mb-[0.3rem] uppercase tracking-[0.04em]">
++						Project
++					</label>
++					<Select
++						ariaLabel="Select project"
++						value={selectedProjectId}
++						onChange={onProjectChange}
++						options={projects.map((p) => ({ value: p.id, label: p.name }))}
++					/>
++				</div>
++			)}
+ 			<div class="mb-[0.875rem]">
+ 				<label
+ 					class="block text-[0.78rem] font-semibold text-text-muted mb-[0.3rem] uppercase tracking-[0.04em]"
+@@ -109,13 +135,28 @@ function NewSourceForm({
+ 	);
+ }
+ 
+-export default function NewSourceModal({ projectId, workspaceSlug, onClose, onCreated }: Props) {
++export default function NewSourceModal({
++	projectId,
++	projects,
++	workspaceSlug,
++	onClose,
++	onCreated,
++}: Props) {
+ 	const [name, setName] = useState("");
+ 	const [description, setDescription] = useState("");
+ 	const [origins, setOrigins] = useState("");
+ 	const [creating, setCreating] = useState(false);
+ 	const [error, setError] = useState<string | null>(null);
+ 	const [newToken, setNewToken] = useState<string | null>(null);
++	const [selectedProjectId, setSelectedProjectId] = useState(projectId);
++
++	// Keep the picker on a valid project as the list loads.
++	useEffect(() => {
++		if (!projects || projects.length === 0) return;
++		if (!projects.some((p) => p.id === selectedProjectId)) {
++			setSelectedProjectId(projects[0].id);
++		}
++	}, [projects, selectedProjectId]);
+ 
+ 	async function handleCreate(e: Event) {
+ 		e.preventDefault();
+@@ -128,7 +169,7 @@ export default function NewSourceModal({ projectId, workspaceSlug, onClose, onCr
+ 			const parsed = parseOrigins(origins);
+ 			if (parsed) body.allowedOrigins = parsed;
+ 			const result = await apiFetch<NewSourceResult>(
+-				`/api/projects/${projectId}/feedback-sources`,
++				`/api/projects/${selectedProjectId}/feedback-sources`,
+ 				{ method: "POST", workspaceSlug, body }
+ 			);
+ 			setNewToken(result.token);
+@@ -152,8 +193,9 @@ export default function NewSourceModal({ projectId, workspaceSlug, onClose, onCr
  
  			{newToken ? (
  				<div class="bg-surface border border-border rounded-md p-4">
@@ -6234,6 +8227,16 @@ index 49ef46d..bfd6f54 100644
  					</p>
  					<code class="block font-mono text-[0.8rem] px-2 py-[0.375rem] bg-bg border border-border rounded break-all">
  						{newToken}
+@@ -174,6 +216,9 @@ export default function NewSourceModal({ projectId, workspaceSlug, onClose, onCr
+ 					error={error}
+ 					onSubmit={handleCreate}
+ 					onCancel={onClose}
++					projects={projects}
++					selectedProjectId={selectedProjectId}
++					onProjectChange={setSelectedProjectId}
+ 				/>
+ 			)}
+ 		</Dialog>
 diff --git a/apps/web/src/islands/ProjectLanding.test.tsx b/apps/web/src/islands/ProjectLanding.test.tsx
 index e736ec2..c8ddb83 100644
 --- a/apps/web/src/islands/ProjectLanding.test.tsx
@@ -6943,7 +8946,7 @@ index 7cdd13d..c327ca0 100644
  		fireEvent.click(wikiItem);
  		expect(screen.queryByRole("menu")).toBeNull();
 diff --git a/apps/web/src/islands/ProjectNav.tsx b/apps/web/src/islands/ProjectNav.tsx
-index 734d95b..59ed3e7 100644
+index 734d95b..5350b40 100644
 --- a/apps/web/src/islands/ProjectNav.tsx
 +++ b/apps/web/src/islands/ProjectNav.tsx
 @@ -1,3 +1,4 @@
@@ -6972,9 +8975,9 @@ index 734d95b..59ed3e7 100644
 +
 +// Global href for a tab in the All Projects view. Issues is the unfiltered
 +// list, Wiki is the workspace-wide wiki (?scope=workspace), Overview is the
-+// projects list. Sprints, Epics, Metrics and Feedback have no workspace-wide
-+// view — their pages resolve a project on their own — so they link bare
-+// instead of silently scoping to whatever project was open last.
++// projects list. Sprints, Epics, Metrics and Feedback are workspace-wide
++// too — their pages list every project when opened with no project param —
++// so they link bare instead of silently scoping to whatever project was open last.
 +function globalTabHref(path: string): string {
 +	if (path === "/projects/view") return "/";
 +	if (path === "/wiki") return "/wiki?scope=workspace";
@@ -7550,8 +9553,163 @@ index d1b3d69..310111c 100644
  				</a>
  			</div>
  
+diff --git a/apps/web/src/islands/SprintManager.test.tsx b/apps/web/src/islands/SprintManager.test.tsx
+index 00b129f..6e4532c 100644
+--- a/apps/web/src/islands/SprintManager.test.tsx
++++ b/apps/web/src/islands/SprintManager.test.tsx
+@@ -4,11 +4,24 @@
+ // and /api/sprints?projectId=... in parallel via raw fetch + buildHeaders.
+ // loading starts as true so the loading state is immediately visible.
+ // The pattern: set the URL, override the stub, await findBy*.
+-import { fireEvent, render, screen, waitFor } from "@testing-library/preact";
++import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/preact";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { __resetProjectStoreForTests } from "../lib/project-context";
+ import SprintManager, { type Sprint } from "./SprintManager";
+ 
++// fireEvent.change is renamed to fireEvent.input by @testing-library/preact
++// once any preact/compat vnode has rendered — Heroicons components render
++// through compat, so the rename is active in this file — and a Preact-core
++// <select onChange> only listens for "change", so the renamed event never
++// reaches the handler. Going through the generic fireEvent with a
++// createEvent.change event bypasses the rename (same helper as IssueList.test.tsx).
++function fireSelectChange(select: HTMLSelectElement, value: string) {
++	const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
++	if (!descriptor?.set) throw new Error("fireSelectChange: no value setter on HTMLSelectElement");
++	descriptor.set.call(select, value);
++	fireEvent(select, createEvent.change(select, { bubbles: true }));
++}
++
+ const PROJECT = { id: "p1", name: "Projektor", key: "PROJ" };
+ 
+ const SPRINT: Sprint = {
+@@ -62,11 +75,11 @@ describe("SprintManager", () => {
+ 		expect(screen.getByText(/Loading sprints/i)).toBeTruthy();
+ 	});
+ 
+-	it("shows 'No project specified' instead of hanging when no projectId is in the URL and no fallback resolves (PROJ-424)", async () => {
++	it("no URL param is global mode: shows the empty state instead of 'No project specified' (PROJ-424 superseded by global views)", async () => {
+ 		mockFetchSprints([], []);
+ 		render(<SprintManager />);
+-		expect(await screen.findByText(/No project specified/i)).toBeTruthy();
+-		expect(screen.queryByText(/Loading sprints/i)).toBeNull();
++		expect(await screen.findByText(/No sprints yet/i)).toBeTruthy();
++		expect(screen.queryByText(/No project specified/i)).toBeNull();
+ 	});
+ 
+ 	it("renders sprint list after fetch resolves", async () => {
+@@ -93,14 +106,107 @@ describe("SprintManager", () => {
+ 		expect(rows[0].textContent).toMatch(/Nov \d+.*→.*Nov \d+/);
+ 	});
+ 
+-	it("falls back to the stored project id when no URL param is present, matching ProjectNav (PROJ-723)", async () => {
++	it("does not fall back to the stored project id when no URL param is present — global mode lists every project (PROJ-723 superseded by global views)", async () => {
+ 		localStorage.setItem("projektor-last-project-id", "p1");
+-		mockFetchSprints([SPRINT]);
++		const calledUrls: string[] = [];
++		vi.stubGlobal(
++			"fetch",
++			vi.fn().mockImplementation((url: string) => {
++				calledUrls.push(String(url));
++				const u = String(url);
++				if (u.endsWith("/api/projects")) {
++					return Promise.resolve({
++						ok: true,
++						json: () => Promise.resolve([PROJECT, { id: "p2", name: "Other", key: "OTH" }]),
++					});
++				}
++				if (u.includes("/api/sprints")) {
++					return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [SPRINT] }) });
++				}
++				return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
++			})
++		);
+ 		render(<SprintManager />);
+ 		expect(await screen.findByText("Sprint 1")).toBeTruthy();
++		// The global list fetch carries no projectId query — nothing was scoped
++		// to the stored project, and the stored id was left untouched.
++		expect(calledUrls.some((u) => u.includes("/api/sprints") && u.includes("projectId="))).toBe(
++			false
++		);
++		expect(calledUrls.some((u) => u.includes("p1") && u.includes("/api/projects/"))).toBe(false);
++		expect(localStorage.getItem("projektor-last-project-id")).toBe("p1");
+ 		localStorage.removeItem("projektor-last-project-id");
+ 	});
+ 
++	it("groups sprints by project in global mode", async () => {
++		const otherProject = { id: "p2", name: "Other", key: "OTH" };
++		const otherSprint: Sprint = {
++			...SPRINT,
++			id: "s2",
++			name: "Sprint 2",
++			projectId: "p2",
++		};
++		mockFetchSprints([SPRINT, otherSprint], [PROJECT, otherProject]);
++		render(<SprintManager />);
++		expect(await screen.findByText("Sprint 1")).toBeTruthy();
++		expect(screen.getByText("Sprint 2")).toBeTruthy();
++		// Both project groups are headed by their project name.
++		expect(screen.getByText("Projektor")).toBeTruthy();
++		expect(screen.getByText("Other")).toBeTruthy();
++		expect(screen.getByText("2 sprints")).toBeTruthy();
++	});
++
++	it("shows a project picker on the create form in global mode, and posts to the picked project", async () => {
++		const otherProject = { id: "p2", name: "Other", key: "OTH" };
++		const mockFetch = vi.fn().mockImplementation((url: string) => {
++			const u = String(url);
++			if (u.endsWith("/api/projects")) {
++				return Promise.resolve({
++					ok: true,
++					json: () => Promise.resolve([PROJECT, otherProject]),
++				});
++			}
++			if (u.includes("/api/sprints")) {
++				return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) });
++			}
++			return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
++		});
++		vi.stubGlobal("fetch", mockFetch);
++		render(<SprintManager />);
++		await screen.findByText(/No sprints yet/i);
++
++		fireEvent.click(screen.getByRole("button", { name: /New sprint/i }));
++		const picker = (await screen.findByLabelText(/Project/i)) as HTMLSelectElement;
++		expect(picker.value).toBe("p1");
++		fireSelectChange(picker, "p2");
++
++		fireEvent.input(screen.getByLabelText(/Name/i), { target: { value: "Sprint 9" } });
++		const form = screen.getByRole("button", { name: /Create sprint/i }).closest("form");
++		if (!form) throw new Error("Create sprint form not found");
++		fireEvent.submit(form);
++
++		await waitFor(() => {
++			const calls = mockFetch.mock.calls as [string, RequestInit][];
++			const postCall = calls.find(
++				([url, init]) => String(url).includes("/api/sprints") && init?.method === "POST"
++			);
++			expect(postCall).toBeDefined();
++			if (!postCall) return;
++			expect(JSON.parse(String(postCall[1].body)).projectId).toBe("p2");
++		});
++	});
++
++	it("shows no project picker on the create form when scoped to one project", async () => {
++		history.replaceState(null, "", "?projectId=p1");
++		mockFetchSprints([]);
++		render(<SprintManager />);
++		await screen.findByText(/No sprints yet/i);
++
++		fireEvent.click(screen.getByRole("button", { name: /New sprint/i }));
++		await screen.findByText("New sprint");
++		expect(screen.queryByLabelText(/Project/i)).toBeNull();
++	});
++
+ 	it("shows empty state when no sprints are returned", async () => {
+ 		history.replaceState(null, "", "?projectId=p1");
+ 		mockFetchSprints([]);
 diff --git a/apps/web/src/islands/SprintManager.tsx b/apps/web/src/islands/SprintManager.tsx
-index cc1bd86..53bc06d 100644
+index cc1bd86..2df1866 100644
 --- a/apps/web/src/islands/SprintManager.tsx
 +++ b/apps/web/src/islands/SprintManager.tsx
 @@ -1,3 +1,4 @@
@@ -7559,7 +9717,15 @@ index cc1bd86..53bc06d 100644
  import { useCallback, useEffect, useState } from "preact/hooks";
  import {
  	currentProject,
-@@ -227,7 +228,7 @@ function VelocityChart({ data, loading }: { data: SprintVelocity[]; loading: boo
+@@ -9,6 +10,7 @@ import { apiFetch } from "../utils/api-client";
+ import { dateInputToUnix, formatUnixDate } from "../utils/date-input";
+ import { issueUrl } from "../utils/issue-url";
+ import { fetchAllIssues } from "../utils/paginate";
++import { fetchProjects, readUrlProjectId } from "../utils/resolve-project-id";
+ import type { CustomFieldValue, ProjectLookup as Project } from "./board-utils";
+ import { Badge } from "./ui/Badge";
+ import { Button } from "./ui/Button";
+@@ -227,7 +229,7 @@ function VelocityChart({ data, loading }: { data: SprintVelocity[]; loading: boo
  										)}
  									</div>
  									<div
@@ -7568,7 +9734,239 @@ index cc1bd86..53bc06d 100644
  										style={{ height: `${Math.max(totalH, 2)}px` }}
  									>
  										{doneH > 0 && (
-@@ -519,7 +520,7 @@ function SprintManagerContent({
+@@ -262,13 +264,20 @@ function VelocityChart({ data, loading }: { data: SprintVelocity[]; loading: boo
+ 
+ function useSprintData(workspaceSlug: string | undefined) {
+ 	const [project, setProject] = useState<Project | null>(null);
++	const [projects, setProjects] = useState<Project[]>([]);
+ 	const [sprints, setSprints] = useState<Sprint[]>([]);
+ 	const [loading, setLoading] = useState(true);
+ 	const [fetchError, setFetchError] = useState<string | null>(null);
+ 
++	// Global mode: no project hint in the URL (the All Projects context). The
++	// page shows every project's sprints and never resolves a fallback project —
++	// ensureProjectResolved (and its localStorage/first-project fallback) is
++	// skipped entirely here. Scoped mode below is unchanged.
++	const isGlobal = readUrlProjectId() === null;
++
+ 	useEffect(() => {
+-		ensureProjectResolved(workspaceSlug);
+-	}, [workspaceSlug]);
++		if (!isGlobal) ensureProjectResolved(workspaceSlug);
++	}, [workspaceSlug, isGlobal]);
+ 
+ 	const projectId = projectReady.value ? (currentProject.value?.id ?? null) : undefined;
+ 	const error = storeProjectError.value ?? fetchError;
+@@ -298,16 +307,57 @@ function useSprintData(workspaceSlug: string | undefined) {
+ 		[workspaceSlug]
+ 	);
+ 
++	const fetchAllSprints = useCallback(async () => {
++		setLoading(true);
++		setFetchError(null);
++		try {
++			const [allProjects, sprintData] = await Promise.all([
++				fetchProjects<Project>(workspaceSlug),
++				apiFetch<{ items: Sprint[] }>("/api/sprints", { workspaceSlug }).catch(() => null),
++			]);
++			setProjects(allProjects);
++			setProject(null);
++			if (sprintData) {
++				setSprints(Array.isArray(sprintData?.items) ? sprintData.items : []);
++			}
++		} catch (e) {
++			setFetchError(String(e));
++		} finally {
++			setLoading(false);
++		}
++	}, [workspaceSlug]);
++
+ 	useEffect(() => {
++		if (isGlobal) {
++			fetchAllSprints();
++			return;
++		}
+ 		if (projectId === undefined) return;
+ 		if (!projectId) {
+ 			setLoading(false);
+ 			return;
+ 		}
+ 		fetchSprints(projectId);
+-	}, [projectId, fetchSprints]);
++	}, [isGlobal, projectId, fetchSprints, fetchAllSprints]);
++
++	// Mode-aware refetch for the create/complete hooks: global re-lists every
++	// project's sprints, scoped re-lists the one project.
++	const refetch = useCallback(async () => {
++		if (isGlobal) await fetchAllSprints();
++		else if (projectId) await fetchSprints(projectId);
++	}, [isGlobal, projectId, fetchSprints, fetchAllSprints]);
+ 
+-	return { projectId: projectId ?? null, project, sprints, loading, error, fetchSprints };
++	return {
++		isGlobal,
++		projectId: projectId ?? null,
++		project,
++		projects,
++		sprints,
++		loading,
++		error,
++		fetchSprints,
++		refetch,
++	};
+ }
+ 
+ function useSprintVelocity(sprints: readonly Sprint[], workspaceSlug: string | undefined) {
+@@ -350,16 +400,31 @@ function useSprintVelocity(sprints: readonly Sprint[], workspaceSlug: string | u
+ function useSprintCreateForm(
+ 	projectId: string | null,
+ 	workspaceSlug: string | undefined,
+-	refetch: (pid: string) => Promise<void>
++	refetch: () => Promise<void>,
++	projects: readonly Project[],
++	isGlobal: boolean
+ ) {
+ 	const [showCreate, setShowCreate] = useState(false);
+ 	const [createName, setCreateName] = useState("");
+ 	const [createGoal, setCreateGoal] = useState("");
+ 	const [createStart, setCreateStart] = useState("");
+ 	const [createEnd, setCreateEnd] = useState("");
++	// Global mode: a sprint belongs to one project, so the form carries a
++	// project picker (default: first project). Scoped mode keeps using projectId.
++	const [createProjectId, setCreateProjectId] = useState("");
+ 	const [creating, setCreating] = useState(false);
+ 	const [createError, setCreateError] = useState<string | null>(null);
+ 
++	useEffect(() => {
++		if (!isGlobal || projects.length === 0) return;
++		if (!projects.some((p) => p.id === createProjectId)) {
++			setCreateProjectId(projects[0].id);
++		}
++	}, [isGlobal, projects, createProjectId]);
++
++	// The project the new sprint will belong to.
++	const createTargetId = isGlobal ? createProjectId : projectId;
++
+ 	function open() {
+ 		setShowCreate(true);
+ 		setCreateName("");
+@@ -375,7 +440,7 @@ function useSprintCreateForm(
+ 
+ 	async function submit(e: Event) {
+ 		e.preventDefault();
+-		if (!projectId || !createName.trim()) return;
++		if (!createTargetId || !createName.trim()) return;
+ 
+ 		setCreating(true);
+ 		setCreateError(null);
+@@ -383,10 +448,10 @@ function useSprintCreateForm(
+ 			await apiFetch("/api/sprints", {
+ 				method: "POST",
+ 				workspaceSlug,
+-				body: buildCreateSprintBody(projectId, createName, createGoal, createStart, createEnd),
++				body: buildCreateSprintBody(createTargetId, createName, createGoal, createStart, createEnd),
+ 			});
+ 			setShowCreate(false);
+-			await refetch(projectId);
++			await refetch();
+ 		} catch (e) {
+ 			setCreateError(String(e));
+ 		} finally {
+@@ -400,6 +465,9 @@ function useSprintCreateForm(
+ 		createGoal,
+ 		createStart,
+ 		createEnd,
++		createProjectId,
++		setCreateProjectId,
++		createTargetId,
+ 		creating,
+ 		createError,
+ 		setCreateName,
+@@ -413,10 +481,9 @@ function useSprintCreateForm(
+ }
+ 
+ function useSprintComplete(
+-	projectId: string | null,
+ 	sprints: readonly Sprint[],
+ 	workspaceSlug: string | undefined,
+-	refetch: (pid: string) => Promise<void>
++	refetch: () => Promise<void>
+ ) {
+ 	const [completeId, setCompleteId] = useState<string | null>(null);
+ 	const [completing, setCompleting] = useState(false);
+@@ -449,7 +516,7 @@ function useSprintComplete(
+ 			if (sprintBeingCompleted) {
+ 				setCompletionSummary({ sprint: sprintBeingCompleted, issues });
+ 			}
+-			if (projectId) await refetch(projectId);
++			await refetch();
+ 		} catch (e) {
+ 			setCompleteError(String(e));
+ 		} finally {
+@@ -471,14 +538,40 @@ function useSprintComplete(
+ 
+ interface SprintManagerContentProps {
+ 	project: Project | null;
++	projects: readonly Project[];
++	isGlobal: boolean;
+ 	sprints: Sprint[];
+ 	createForm: ReturnType<typeof useSprintCreateForm>;
+ 	complete: ReturnType<typeof useSprintComplete>;
+ 	velocity: ReturnType<typeof useSprintVelocity>;
+ }
+ 
++/** Global mode groups sprints under their project (projects-list order; a
++ * sprint whose project is not in the list lands under "Unknown project"). */
++function groupSprintsByProject(
++	sprints: readonly Sprint[],
++	projects: readonly Project[]
++): Array<{ project: Project | null; sprints: Sprint[] }> {
++	const groups: Array<{ project: Project | null; sprints: Sprint[] }> = projects.map((p) => ({
++		project: p,
++		sprints: [],
++	}));
++	const byId = new Map(projects.map((p, i) => [p.id, groups[i]]));
++	const unknown: Sprint[] = [];
++	for (const s of sprints) {
++		const g = byId.get(s.projectId);
++		if (g) g.sprints.push(s);
++		else unknown.push(s);
++	}
++	const nonEmpty = groups.filter((g) => g.sprints.length > 0);
++	if (unknown.length > 0) nonEmpty.push({ project: null, sprints: unknown });
++	return nonEmpty;
++}
++
+ function SprintManagerContent({
+ 	project,
++	projects,
++	isGlobal,
+ 	sprints,
+ 	createForm,
+ 	complete,
+@@ -488,6 +581,13 @@ function SprintManagerContent({
+ 	const completedSprints = completedSprintsOf(sprints);
+ 	const showActiveNotice = shouldShowActiveNotice(activeCount, createForm.showCreate);
+ 	const showVelocity = shouldShowVelocity(completedSprints.length, velocity.velocityLoading);
++	// The "already active" warning is per project: in global mode it counts
++	// active sprints in the project the new sprint would belong to, not across
++	// the whole workspace.
++	const createTargetActiveCount = isGlobal
++		? activeCountOf(sprints.filter((s) => s.projectId === createForm.createTargetId))
++		: activeCount;
++	const groups = isGlobal ? groupSprintsByProject(sprints, projects) : null;
+ 
+ 	return (
+ 		<div>
+@@ -512,14 +612,14 @@ function SprintManagerContent({
+ 			)}
+ 
+ 			{/* Active sprint warning */}
+-			{showActiveNotice && <ActiveSprintNotice sprints={sprints} />}
++			{showActiveNotice && <ActiveSprintNotice sprints={sprints} isGlobal={isGlobal} />}
+ 
+ 			{/* Header row */}
+ 			<div class="flex justify-between items-center mb-4">
  				<p class="m-0 text-sm text-text-muted">{sprintCountLabel(sprints.length)}</p>
  				{!createForm.showCreate && (
  					<Button variant="primary" size="sm" onClick={createForm.open}>
@@ -7577,7 +9975,105 @@ index cc1bd86..53bc06d 100644
  					</Button>
  				)}
  			</div>
-@@ -609,9 +610,9 @@ function SprintBreadcrumb({ project }: { project: Project | null }) {
+@@ -527,7 +627,11 @@ function SprintManagerContent({
+ 			{/* Create form */}
+ 			{createForm.showCreate && (
+ 				<CreateSprintForm
+-					activeCount={activeCount}
++					activeCount={createTargetActiveCount}
++					projects={projects}
++					isGlobal={isGlobal}
++					createProjectId={createForm.createProjectId}
++					onProjectChange={createForm.setCreateProjectId}
+ 					createName={createForm.createName}
+ 					createGoal={createForm.createGoal}
+ 					createStart={createForm.createStart}
+@@ -543,16 +647,45 @@ function SprintManagerContent({
+ 				/>
+ 			)}
+ 
+-			{/* Sprint list */}
+-			<SprintList
+-				sprints={sprints}
+-				completeId={complete.completeId}
+-				completing={complete.completing}
+-				completeError={complete.completeError}
+-				onStartComplete={complete.start}
+-				onConfirmComplete={complete.confirm}
+-				onCancelComplete={complete.cancel}
+-			/>
++			{/* Sprint list — grouped by project in global mode, flat when scoped.
++			    An empty global list falls through to the flat list so its
++			    "No sprints yet" empty state still renders. */}
++			{groups && groups.length > 0 ? (
++				groups.map(({ project: groupProject, sprints: groupSprints }) => (
++					<section key={groupProject?.id ?? "unknown"} class="mb-6 last:mb-0">
++						<h2 class="m-0 mb-3 text-sm font-semibold text-text-base flex items-center gap-2">
++							{groupProject ? groupProject.name : "Unknown project"}
++							{groupProject && (
++								<span class="font-mono text-xs px-2 py-[0.125rem] rounded bg-surface border border-border text-text-muted">
++									{groupProject.key}
++								</span>
++							)}
++							<span class="font-normal text-text-muted">
++								{sprintCountLabel(groupSprints.length)}
++							</span>
++						</h2>
++						<SprintList
++							sprints={groupSprints}
++							completeId={complete.completeId}
++							completing={complete.completing}
++							completeError={complete.completeError}
++							onStartComplete={complete.start}
++							onConfirmComplete={complete.confirm}
++							onCancelComplete={complete.cancel}
++						/>
++					</section>
++				))
++			) : (
++				<SprintList
++					sprints={sprints}
++					completeId={complete.completeId}
++					completing={complete.completing}
++					completeError={complete.completeError}
++					onStartComplete={complete.start}
++					onConfirmComplete={complete.confirm}
++					onCancelComplete={complete.cancel}
++				/>
++			)}
+ 
+ 			{/* Velocity chart */}
+ 			{showVelocity && (
+@@ -563,13 +696,15 @@ function SprintManagerContent({
+ }
+ 
+ export default function SprintManager({ workspaceSlug }: Props) {
+-	const { projectId, project, sprints, loading, error, fetchSprints } =
++	const { isGlobal, projectId, project, projects, sprints, loading, error, refetch } =
+ 		useSprintData(workspaceSlug);
+ 	const velocity = useSprintVelocity(sprints, workspaceSlug);
+-	const createForm = useSprintCreateForm(projectId, workspaceSlug, fetchSprints);
+-	const complete = useSprintComplete(projectId, sprints, workspaceSlug, fetchSprints);
++	const createForm = useSprintCreateForm(projectId, workspaceSlug, refetch, projects, isGlobal);
++	const complete = useSprintComplete(sprints, workspaceSlug, refetch);
+ 
+-	if (!projectId && !loading) {
++	// "No project specified" is the scoped-mode gate only: in global mode a
++	// null projectId is expected (the page lists every project).
++	if (!isGlobal && !projectId && !loading) {
+ 		return <p class="text-text-muted">No project specified. Add ?projectId= to the URL.</p>;
+ 	}
+ 
+@@ -584,6 +719,8 @@ export default function SprintManager({ workspaceSlug }: Props) {
+ 	return (
+ 		<SprintManagerContent
+ 			project={project}
++			projects={projects}
++			isGlobal={isGlobal}
+ 			sprints={sprints}
+ 			createForm={createForm}
+ 			complete={complete}
+@@ -609,15 +746,25 @@ function SprintBreadcrumb({ project }: { project: Project | null }) {
  	);
  }
  
@@ -7588,9 +10084,80 @@ index cc1bd86..53bc06d 100644
 +   yellow note card. */
 +const ACTIVE_SPRINT_NOTICE_CLASS = "note-card mb-4 text-sm text-text-base";
  
- function ActiveSprintNotice({ sprints }: { sprints: Sprint[] }) {
- 	const active = sprints.find((s) => s.status === "active");
-@@ -884,7 +885,7 @@ function SprintRow({
+-function ActiveSprintNotice({ sprints }: { sprints: Sprint[] }) {
+-	const active = sprints.find((s) => s.status === "active");
++function ActiveSprintNotice({ sprints, isGlobal }: { sprints: Sprint[]; isGlobal: boolean }) {
++	const active = sprints.filter((s) => s.status === "active");
++	const first = active[0];
++	// Global mode can have one active sprint per project — name the count
++	// instead of implying a single active sprint.
++	if (isGlobal && active.length > 1) {
++		return (
++			<div role="status" class={ACTIVE_SPRINT_NOTICE_CLASS}>
++				<strong>{active.length} sprints</strong> are currently active across projects.
++			</div>
++		);
++	}
+ 	return (
+ 		<div role="status" class={ACTIVE_SPRINT_NOTICE_CLASS}>
+-			Sprint <strong>{active?.name}</strong> is currently active.
++			Sprint <strong>{first?.name}</strong> is currently active.
+ 		</div>
+ 	);
+ }
+@@ -628,6 +775,10 @@ const CREATE_FORM_ACTIVE_WARNING_CLASS =
+ 
+ interface CreateSprintFormProps {
+ 	activeCount: number;
++	projects: readonly Project[];
++	isGlobal: boolean;
++	createProjectId: string;
++	onProjectChange: (v: string) => void;
+ 	createName: string;
+ 	createGoal: string;
+ 	createStart: string;
+@@ -693,6 +844,10 @@ function SprintDateFields({
+ 
+ function CreateSprintForm({
+ 	activeCount,
++	projects,
++	isGlobal,
++	createProjectId,
++	onProjectChange,
+ 	createName,
+ 	createGoal,
+ 	createStart,
+@@ -718,6 +873,29 @@ function CreateSprintForm({
+ 			)}
+ 
+ 			<form onSubmit={onSubmit}>
++				{isGlobal && projects.length > 1 && (
++					<div class="mb-4">
++						<label
++							class="block text-[0.78rem] font-semibold text-text-muted mb-[0.3rem] uppercase tracking-[0.04em]"
++							for="spr-project"
++						>
++							Project *
++						</label>
++						<select
++							id="spr-project"
++							class="w-full px-3 py-[0.4rem] border border-border rounded text-sm bg-bg text-text-base"
++							value={createProjectId}
++							onChange={(e) => onProjectChange((e.target as HTMLSelectElement).value)}
++						>
++							{projects.map((p) => (
++								<option key={p.id} value={p.id}>
++									{p.name}
++								</option>
++							))}
++						</select>
++					</div>
++				)}
++
+ 				<div class="mb-4">
+ 					<label
+ 						class="block text-[0.78rem] font-semibold text-text-muted mb-[0.3rem] uppercase tracking-[0.04em]"
+@@ -884,7 +1062,7 @@ function SprintRow({
  					variant="outline"
  					size="sm"
  				>
